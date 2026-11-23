@@ -27,6 +27,46 @@ class PageImage:
     embedded_text: str = ""
 
 
+def unmapped_text_reason(text: str) -> Optional[str]:
+    """Why vector-PDF text cannot be trusted as-is, or None.
+
+    A PDF can embed a font without a ToUnicode map: it looks right on screen but extracts as
+    '(cid:123)' or private-use codes. Such cells must go to review, never pass as verified."""
+    if "(cid:" in text:
+        return "pdf_text_unmapped=(cid:)"
+    for ch in text:
+        o = ord(ch)
+        if ch == "�":
+            return "pdf_text_unmapped=U+FFFD"
+        if 0xE000 <= o <= 0xF8FF:
+            return f"pdf_text_unmapped=private-use U+{o:04X}"
+        if (o < 0x20 and ch not in "\n\t") or 0x7F <= o <= 0x9F:
+            return f"pdf_text_unmapped=control U+{o:04X}"
+    return None
+
+
+def list_pdf_fonts(path: str) -> List[str]:
+    """Font names a PDF declares (its text parts). A hint when an image in it uses a font this PC lacks:
+    screenshots record no font, but the same document often uses it elsewhere."""
+    from pdfminer.pdfdocument import PDFDocument
+    from pdfminer.pdfpage import PDFPage
+    from pdfminer.pdfparser import PDFParser
+    from pdfminer.pdftypes import resolve1
+
+    names = set()
+    try:
+        with open(path, "rb") as f:
+            for page in PDFPage.create_pages(PDFDocument(PDFParser(f))):
+                fonts = resolve1((resolve1(page.resources) or {}).get("Font")) or {}
+                for ref in fonts.values():
+                    base = str(resolve1(ref).get("BaseFont", "")).strip("/'\"")
+                    if base:
+                        names.add(base.split("+", 1)[-1])  # drop the subset tag "ABCDEF+"
+    except Exception:
+        return []
+    return sorted(names)
+
+
 @dataclass
 class VectorTable:
     rows: List[List[str]]

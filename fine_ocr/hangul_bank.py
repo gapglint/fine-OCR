@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -12,6 +13,20 @@ from .font_backend import render_hangul_batch_rgb
 from .glyph_bank import compute_canvas_geometry
 
 DEFAULT_CACHE_DIR = os.path.join("data", "font_cache")
+
+# Stage B (rare 8,822 syllables) renders for ~2s per font. Font detection compares many candidate fonts
+# and the 2,350 common syllables are enough to tell them apart, so detection switches Stage B off.
+_RARE_DISABLED = 0
+
+
+@contextmanager
+def no_rare_fallback():
+    global _RARE_DISABLED
+    _RARE_DISABLED += 1
+    try:
+        yield
+    finally:
+        _RARE_DISABLED -= 1
 
 
 def get_ksx1001_hangul() -> List[str]:
@@ -208,7 +223,7 @@ class HangulBank:
 
             # Stage B: Rare Hangul syllable fallback (full 11,172 Unicode) if Stage A looks like a
             # square Hangul block (decent energy) yet didn't hit high NCC in KS X 1001!
-            if 0.65 <= ncc < rare_ncc_trigger and x_sq[i] >= 0.55 * self.min_energy:
+            if _RARE_DISABLED == 0 and 0.65 <= ncc < rare_ncc_trigger and x_sq[i] >= 0.55 * self.min_energy:
                 self._ensure_rare_index()
                 assert self._rare_mat is not None and self._rare_norms_sq is not None
                 assert self._rare_norms is not None and self._rare_chars is not None and self._rare_rgb is not None

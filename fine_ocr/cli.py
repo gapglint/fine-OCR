@@ -14,7 +14,7 @@ from .font_detector import auto_detect_font, build_auto_decoder_for_grid
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import detect_table, detect_tables
 from .line_decoder import LineDecoder, MultiFontDecoder
-from .pdf_loader import PDFImageLoader
+from .pdf_loader import PDFImageLoader, unmapped_text_reason
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -170,7 +170,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
                             "num_cols": ncols,
                             "elapsed_ms": round(elapsed_ms, 2),
                             "rows": vt.rows,
-                            "verified": [[True] * len(r) for r in vt.rows],
+                            "verified": [[unmapped_text_reason(c) is None for c in r] for r in vt.rows],
                             "worst_char_ncc": [[1.0] * len(r) for r in vt.rows],
                             "worst_char_mae": [[0.0] * len(r) for r in vt.rows],
                         }

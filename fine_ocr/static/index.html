@@ -150,6 +150,11 @@
   .crop-box img { display: block; max-width: none; max-height: none; image-rendering: pixelated; border: 1px solid var(--line-strong); margin-top: 2px; background: #fff; }
 
   .table-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
+  .font-banner {
+    background: var(--warn-bg); color: var(--fg); border-bottom: 1px solid var(--line); border-left: 3px solid var(--warn);
+    padding: 6px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; flex-shrink: 0;
+  }
+  .font-banner b { color: var(--warn); }
   .table-scroll { flex: 1; overflow: auto; }
   table.grid { border-collapse: collapse; width: 100%; font-size: 12.5px; font-family: var(--font-data); font-variant-numeric: tabular-nums; }
   table.grid th {
@@ -278,6 +283,7 @@
           <button id="btnCopyTsv" onclick="copyTableTsv()" disabled>표 전체 복사 (Excel Ctrl+V)</button>
         </div>
       </div>
+      <div id="fontBanner" class="font-banner" hidden></div>
       <div id="tableScroll" class="table-scroll">
         <div class="empty-state">
           <h2>PDF 또는 표 이미지를 이 창에 끌어다 놓으세요</h2>
@@ -294,6 +300,7 @@ let selectedFile = null;
 let currentJobId = null;
 let pollTimer = null;
 let tablesData = [];
+let pdfFonts = [];
 let activeIdx = null;
 let activeCell = null; // {row, col}
 let zoomRatio = 1.0;
@@ -400,6 +407,7 @@ async function pollJob() {
 
   const prevLen = tablesData.length;
   tablesData = st.tables || [];
+  pdfFonts = st.pdf_fonts || [];
   if (tablesData.length !== prevLen) {
     renderSidebar();
     if (activeIdx === null && tablesData.length > 0) selectTable(0);
@@ -447,10 +455,35 @@ function selectTable(idx) {
   document.getElementById('btnApplyEdit').disabled = true;
 }
 
+// font finder: shown when no available font matches this table's glyph shapes
+function renderFontBanner(t) {
+  const el = document.getElementById('fontBanner');
+  const missing = t.has_image && t.font_fit < 0.6;
+  el.hidden = !missing;
+  if (!missing) return;
+  const hint = pdfFonts.length ? ` · 이 PDF에 쓰인 폰트: ${pdfFonts.map(esc).join(', ')}` : '';
+  el.innerHTML =
+    `<span><b>맞는 폰트 없음</b> - 가장 가까운 설치 폰트 ${esc(t.detected_font)}, 글자 모양 일치 ${Math.round(t.font_fit * 100)}%${hint}</span>` +
+    `<button onclick="saveFontSample()">글자 샘플 저장</button>` +
+    (window.pywebview ? `<button onclick="openFontFolder()">폰트 폴더</button>` : '') +
+    `<span class="hint">샘플을 폰트 식별 사이트(예: WhatTheFont)에 올려 이름을 찾고, 폰트 파일을 폰트 폴더에 넣은 뒤 다시 추출</span>`;
+}
+
+function saveFontSample() {
+  if (activeIdx === null || !currentJobId) return;
+  const url = `/api/jobs/${currentJobId}/font_sample/${activeIdx}`;
+  if (!window.pywebview) { window.open(url, '_blank'); return; }
+  const base = selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'table';
+  window.pywebview.api.save_export(url, `${base}_font_sample.png`).then(saved => {
+    if (saved) document.getElementById('statusText').textContent = `글자 샘플 저장됨: ${saved}`;
+  });
+}
+
 function renderTable() {
   const wrap = document.getElementById('tableScroll');
   if (activeIdx === null || !tablesData[activeIdx]) return;
   const t = tablesData[activeIdx];
+  renderFontBanner(t);
   const onlyAudit = document.getElementById('auditOnlyChk').checked;
   document.getElementById('tblTitle').textContent =
     `P${String(t.page).padStart(2,'0')} 표 ${t.table_idx+1} (${t.num_rows}행 × ${t.num_cols}열 | ${t.detected_font} | ${t.elapsed_ms}ms)`;

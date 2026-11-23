@@ -28,7 +28,7 @@ from .font_detector import build_auto_decoder_for_grid
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import detect_tables
 from .line_decoder import MultiFontDecoder, refine_with_document_glyphs
-from .pdf_loader import PDFImageLoader
+from .pdf_loader import PDFImageLoader, list_pdf_fonts, unmapped_text_reason
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 DATA_DIR = os.path.abspath("data")
@@ -76,6 +76,7 @@ class WebTableData:
     recon_canvases: Dict[Tuple[int, int], np.ndarray] = field(default_factory=dict)
     grid: Any = None  # kept for the self-calibration re-check pass
     decoder: Any = None  # font decoder used for this table (re-check, on-demand diff)
+    font_fit: float = 1.0  # share of cells whose glyph shapes matched the chosen font
 
     def audit_count(self) -> int:
         return sum(1 for r, vr in zip(self.rows, self.verified) for t, ok in zip(r, vr) if t and not ok)
@@ -98,6 +99,7 @@ class WebTableData:
             "elapsed_ms": round(self.elapsed_ms, 1),
             "has_image": self.page_rgb is not None,
             "cell_bboxes": self.cell_bboxes,
+            "font_fit": round(self.font_fit, 3),
             "rows": self.rows,
             "verified": self.verified,
             "worst_char_ncc": [[round(x, 4) for x in r] for r in self.worst_char_ncc],
@@ -139,6 +141,7 @@ class ExtractionJob:
     tables: List[WebTableData] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     created_at: float = field(default_factory=time.time)
+    pdf_fonts: List[str] = field(default_factory=list)  # font names the PDF declares (font-finder hint)
 
 
 JOBS: Dict[str, ExtractionJob] = {}
@@ -266,6 +269,8 @@ def _run_job_thread(job: ExtractionJob) -> None:
             main_pages = loader.list_main_table_pages() if job.page_spec.lower() == "main" else None
             page_nums = _parse_page_spec(job.page_spec, loader.num_pages, main_pages)
             job.total_pages = len(page_nums)
+            if not loader.is_image_file:
+                job.pdf_fonts = list_pdf_fonts(job.file_path)
             if not page_nums:
                 job.status = "error"
                 job.error = "지정한 페이지 범위에 유효한 페이지가 없습니다."
@@ -286,6 +291,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                         elapsed = (time.perf_counter() - t0) * 1000.0
                         cols = vt.rows[0] if len(vt.rows) > 1 else [f"Col_{i+1}" for i in range(len(vt.rows[0]))]
                         body = vt.rows[1:] if len(vt.rows) > 1 else vt.rows
+                        issues = [[unmapped_text_reason(c) for c in r] for r in body]
                         job.tables.append(
                             WebTableData(
                                 page=pnum,
@@ -294,10 +300,10 @@ def _run_job_thread(job: ExtractionJob) -> None:
                                 detected_font="PDF_VECTOR_TEXT",
                                 columns=cols,
                                 rows=body,
-                                verified=[[True] * len(r) for r in body],
+                                verified=[[i is None for i in r] for r in issues],
                                 worst_char_ncc=[[1.0] * len(r) for r in body],
                                 worst_char_mae=[[0.0] * len(r) for r in body],
-                                reasons=[[[] for _ in r] for r in body],
+                                reasons=[[[i] if i else [] for i in r] for r in issues],
                                 elapsed_ms=elapsed,
                             )
                         )
@@ -387,6 +393,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             recon_canvases=rec_map,
                             grid=grid,
                             decoder=dec_used,
+                            font_fit=_fit_ratio(details),
                         )
                     )
 
@@ -488,9 +495,40 @@ async def api_job_status(request: Request) -> JSONResponse:
             "total_pages": job.total_pages,
             "total_nonempty": total_ne,
             "total_audit": total_aud,
+            "pdf_fonts": job.pdf_fonts,
             "tables": [t.to_summary_dict(i) for i, t in enumerate(job.tables)],
         }
     )
+
+
+async def api_font_sample(request: Request) -> Response:
+    """A few text crops of one table stacked at 2x: for identifying a font this PC lacks (e.g. WhatTheFont)."""
+    job = JOBS.get(request.path_params["job_id"])
+    tidx = int(request.path_params["tidx"])
+    if job is None or not (0 <= tidx < len(job.tables)) or job.tables[tidx].page_rgb is None:
+        return Response(status_code=404)
+    tbl = job.tables[tidx]
+    # one cell per distinct text, longest first: shows the most different glyphs
+    first: Dict[str, Tuple[int, int]] = {}
+    for ri, r in enumerate(tbl.rows):
+        for ci, t in enumerate(r):
+            if t and t not in first:
+                first[t] = (ri, ci)
+    cells = [first[t] for t in sorted(first, key=len, reverse=True)]
+    crops = [c for c in (_text_crop(tbl, ri, ci) for ri, ci in cells[:8]) if c is not None]
+    if not crops:
+        return Response(status_code=404)
+    w = max(c.shape[1] for c in crops)
+    bg = np.full((10, w, 3), 255, np.uint8)
+    rows = []
+    for c in crops:
+        pad = np.full((c.shape[0], w - c.shape[1], 3), 255, np.uint8)
+        rows += [np.concatenate([c, pad], axis=1), bg]
+    im = Image.fromarray(np.concatenate(rows, axis=0))
+    im = im.resize((im.width * 2, im.height * 2), Image.NEAREST)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return Response(buf.getvalue(), media_type="image/png")
 
 
 async def api_job_cancel(request: Request) -> JSONResponse:
@@ -722,6 +760,7 @@ app = Starlette(
         Route("/api/jobs/{job_id}/page_image/{tidx:int}", api_page_image),
         Route("/api/jobs/{job_id}/cell_zoom/{tidx:int}/{row:int}/{col:int}", api_cell_zoom),
         Route("/api/jobs/{job_id}/cell", api_edit_cell, methods=["PATCH"]),
+        Route("/api/jobs/{job_id}/font_sample/{tidx:int}", api_font_sample),
         Route("/api/jobs/{job_id}/export/{fmt}", api_export),
     ]
 )

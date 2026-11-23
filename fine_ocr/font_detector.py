@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -16,7 +17,7 @@ from .font_backend import (
 )
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import TableGrid, TextLineStrip
-from .hangul_bank import HangulBank
+from .hangul_bank import HangulBank, no_rare_fallback
 from .line_decoder import LineDecoder, MultiFontDecoder
 
 # Tier 1 priority pools (checked first in < 0.15s; Tier 2 sweeps ALL installed Windows fonts automatically!)
@@ -303,7 +304,26 @@ def _score_font_with_gt(
     return float(np.mean(nccs)), float(np.mean(maes))
 
 
-def auto_detect_font(
+TIER2_BUDGET_S = 60.0
+_COMMON_FAMILY_TOKENS = (
+    "arial", "helvetica", "times", "verdana", "tahoma", "georgia", "trebuchet", "courier", "consolas",
+    "lucida", "segoe", "calibri", "cambria", "candara", "corbel", "constantia", "franklin", "gill",
+    "century", "garamond", "book", "noto", "roboto", "open sans", "dejavu", "liberation", "sans", "serif",
+    "mono", "gothic", "굴림", "돋움", "바탕", "궁서", "맑은", "나눔", "nanum",
+)
+
+
+def _is_common_family(face: str) -> bool:
+    low = face.lower()
+    return any(t in low for t in _COMMON_FAMILY_TOKENS)
+
+
+def auto_detect_font(grid: TableGrid, *args, **kwargs) -> "DetectedFontProfile":
+    with no_rare_fallback():  # detection only needs common syllables (see hangul_bank)
+        return _auto_detect_font(grid, *args, **kwargs)
+
+
+def _auto_detect_font(
     grid: TableGrid,
     gt_samples: Optional[List[Tuple[TextLineStrip, str]]] = None,
     enable_tier2: bool = True,
@@ -430,13 +450,18 @@ def auto_detect_font(
 
     # --- Tier 2 Full-System Font Sweep (ALL ~150+ installed Windows fonts!) ---
     if enable_tier2 and (best is None or best.score_ncc < lock_ncc):
-        remaining = [f for f in sorted(installed) if f not in seen]
+        # ~1s per font and 300+ installed fonts: common document families first, then stop at the time
+        # budget - an unmatched table then goes to review with the font finder instead of a long wait
+        remaining = sorted((f for f in installed if f not in seen), key=lambda f: (not _is_common_family(f), f))
+        deadline = time.perf_counter() + TIER2_BUDGET_S
         use_ko = has_hangul
         probe_strip = samples[:1]
         probe_scores: List[Tuple[float, str, int, int]] = []
         # Fast probe uses compact charset (36 chars instead of 93) -> 3x faster per system font!
         fast_charset = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-_=(),%"
         for face in remaining:
+            if time.perf_counter() > deadline:
+                break
             if use_ko and not _font_supports_hangul(face):
                 continue
             fh_cands = _measure_font_height_for_target(face, 400, obs_h, use_hangul=use_ko)
