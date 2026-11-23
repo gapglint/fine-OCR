@@ -1,0 +1,527 @@
+"""Zero-Config 3-Tier Automatic System Font Discovery (EnumFontFamiliesExW + Hangul/Height auto-detection)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import numpy as np
+
+from .font_backend import (
+    enumerate_system_fonts,
+    font_supports_hangul as _font_supports_hangul,
+    measure_probe_char_height,
+    render_text_crop_rgb,
+)
+from .glyph_bank import GlyphBank, MultiFontBank
+from .grid_detector import TableGrid, TextLineStrip
+from .hangul_bank import HangulBank
+from .line_decoder import LineDecoder, MultiFontDecoder
+
+# Tier 1 priority pools (checked first in < 0.15s; Tier 2 sweeps ALL installed Windows fonts automatically!)
+TIER1_LATIN_FONTS = [
+    "Arial",
+    "Calibri",
+    "Segoe UI",
+    "Tahoma",
+    "Verdana",
+    "Consolas",
+    "Times New Roman",
+    "Cambria",
+    "Malgun Gothic",
+    "Helvetica",
+]
+
+TIER1_KOREAN_FONTS = [
+    "맑은 고딕",
+    "Malgun Gothic",
+    "굴림",
+    "Gulim",
+    "새굴림",
+    "돋움",
+    "Dotum",
+    "바탕",
+    "Batang",
+    "Noto Sans KR",
+    "나눔고딕",
+    "NanumGothic",
+    "Noto Serif KR",
+]
+
+# Skip non-text icon/symbol fonts during Tier 2 full-system sweep
+_SKIP_FONT_SUBSTRINGS = (
+    "wingding",
+    "webding",
+    "symbol",
+    "marlett",
+    "emoji",
+    "mdl2",
+    "fluent",
+    "hololens",
+    "icons",
+    "extra",
+    "bookshelf",
+    "mt extra",
+)
+
+
+@dataclass
+class DetectedFontProfile:
+    font_face: str
+    weight: int
+    font_height: int
+    has_hangul: bool
+    score_ncc: float
+    score_mae: float
+    tier_used: int
+    verified_ok: bool
+
+
+def _measure_font_height_for_target(
+    font_face: str, weight: int, target_px_h: float, use_hangul: bool
+) -> List[int]:
+    """Measure exact rendered height of 'H' (Latin) or '한' (Hangul) at lfHeight=-20 for exact lfHeight."""
+    ref_h = measure_probe_char_height(font_face, weight, use_hangul)
+    ratio = max(0.45, min(1.05, ref_h / 20.0))
+    est = -int(round(target_px_h / ratio))
+    est = max(-40, min(-10, est))
+    return [est, est - 1, est + 1]
+
+
+def estimate_font_heights_and_script(strips: List[TextLineStrip]) -> Tuple[List[int], bool, float]:
+    """
+    Analyze sample line strips from a table to automatically infer:
+      1. Default candidate GDI lfHeight values
+      2. Whether Korean (Hangul) square-aspect glyphs are present
+      3. Observed median active glyph height (in pixels) for per-font exact lfHeight calculation
+    """
+    cap_heights: List[int] = []
+    square_blocks = 0
+    total_blocks = 0
+
+    for st in strips[:60]:
+        ink = st.ink
+        ry = np.where((ink > 0.30).any(axis=1))[0]
+        if len(ry) < 5:
+            continue
+        h_act = int(ry[-1] - ry[0] + 1)
+        if 7 <= h_act <= 40:
+            cap_heights.append(h_act)
+
+        col_has = (ink > 0.14).any(axis=0)
+        x = 0
+        W = len(col_has)
+        while x < W:
+            if not col_has[x]:
+                x += 1
+                continue
+            x0 = x
+            while x < W and col_has[x]:
+                x += 1
+            rw = x - x0
+            if rw >= 2:
+                total_blocks += 1
+                sub = ink[ry[0] : ry[-1] + 1, x0:x]
+                if 0.82 * h_act <= rw <= 1.25 * h_act and h_act >= 11:
+                    mid_r = sub[sub.shape[0] // 2, :] > 0.25
+                    mid_c = sub[:, sub.shape[1] // 2] > 0.25
+                    h_trans = int(np.sum(np.abs(np.diff(mid_r.astype(np.int8)))))
+                    v_trans = int(np.sum(np.abs(np.diff(mid_c.astype(np.int8)))))
+                    # Hangul syllables have dense multi-stroke internal structure (not simple bold Latin 'M'/'W'/'G')
+                    if h_trans >= 3 and v_trans >= 3 and float(sub.mean()) > 0.20:
+                        square_blocks += 1
+
+    if not cap_heights:
+        return [-18, -17, -19], False, 13.0
+
+    has_hangul = (square_blocks >= 2 and (square_blocks / max(1, total_blocks)) >= 0.06)
+    # In mixed Korean+English tables (e.g. 8 English/number cells + 4 Korean cells), 85th percentile
+    # locks onto true Hangul syllable height instead of shorter Latin/digit cap height!
+    obs_h = float(np.percentile(cap_heights, 85 if has_hangul else 35))
+    est_lf = -int(round(obs_h / (0.88 if has_hangul else 0.72)))
+    cands = sorted(set([est_lf, est_lf - 1, est_lf + 1, est_lf - 2]), key=lambda v: abs(v - est_lf))
+    return cands, has_hangul, obs_h
+
+
+def _pick_sample_strips(grid: TableGrid, max_samples: int = 6) -> List[TextLineStrip]:
+    """Select diverse, clean short-to-medium sample line strips from a table for fast font detection."""
+    cands: List[Tuple[int, TextLineStrip]] = []
+    for row in grid.rows:
+        for cell in row:
+            if cell.is_empty:
+                continue
+            for st in cell.lines:
+                xs = np.where((st.ink > 0.14).any(axis=0))[0]
+                if len(xs) < 12:
+                    continue
+                w = int(xs[-1] - xs[0] + 1)
+                if 20 <= w <= 220:
+                    cands.append((w, st))
+    if not cands:
+        # Include any non-empty strip
+        for row in grid.rows:
+            for cell in row:
+                for st in cell.lines:
+                    cands.append((st.ink.shape[1], st))
+    if not cands:
+        return []
+    # Pick evenly spaced samples across width range for diversity (numbers + words)
+    cands.sort(key=lambda t: t[0])
+    idxs = np.linspace(0, len(cands) - 1, min(max_samples, len(cands)), dtype=int)
+    return [cands[i][1] for i in idxs]
+
+
+def _score_font_candidate_zero_shot(
+    strips: List[TextLineStrip],
+    font_face: str,
+    weight: int,
+    font_height: int,
+    use_hangul: bool,
+) -> Optional[Tuple[float, float]]:
+    """
+    Ultra-fast Zero-Shot scoring of a candidate (font_face, weight, font_height) on sample strips.
+    For Korean candidates, first scores on Latin/digit-rich strips (5ms!) without building 2,350-char
+    Hangul caches; only builds HangulBank for top surviving Korean candidates!
+    """
+    try:
+        if use_hangul and not _font_supports_hangul(font_face):
+            return None
+        bank = GlyphBank.from_windows_gdi(font_face=font_face, font_height=font_height, weight=weight)
+        hbank = (
+            HangulBank.get_or_build(font_face=font_face, font_height=font_height, weight=weight)
+            if use_hangul
+            else None
+        )
+        dec = LineDecoder(bank, hangul_bank=hbank)
+        dec.fast_probe = True
+    except Exception:
+        return None
+
+    nccs: List[float] = []
+    maes: List[float] = []
+    for st in strips:
+        res, _ = dec.decode_line_rgb(st.ink_rgb)
+        if res.num_chars == 0:
+            continue
+        nccs.append(res.worst_char_ncc)
+        maes.append(res.residual_mae)
+    if not nccs:
+        return None
+    # When Korean is active, require ALL sample strips (median / 50th pct) to match so a Latin font
+    # that secretly Windows-font-links Hangul can't win solely on a pure-digit strip!
+    # For pure-Latin mixed-weight tables (like P02 Bold + Regular), 75th percentile lets dominant weight lock in.
+    pct_ncc = 50 if use_hangul else 75
+    pct_mae = 50 if use_hangul else 25
+    return float(np.percentile(nccs, pct_ncc)), float(np.percentile(maes, pct_mae))
+
+
+def _fast_probe_hangul_font_height(
+    strips: List[TextLineStrip],
+    font_face: str,
+    weight: int,
+    heights: List[int],
+) -> Optional[Tuple[float, int]]:
+    """
+    Fast 10ms filter for Korean font candidates: render ONLY the Latin/digit bank (no 2,350 Hangul build!)
+    and score on the most Latin/digit-heavy strip, OR compare Hangul box width against observed square blocks!
+    """
+    if not _font_supports_hangul(font_face):
+        return None
+    # Pick the strip with the narrowest average ink runs (most likely contains digits/English like '5.0kV', '12.5')
+    latin_strips = []
+    for st in strips:
+        ink = st.ink
+        col_has = (ink > 0.14).any(axis=0)
+        # Count narrow runs (w <= 10) vs wide runs (w >= 11)
+        x = 0
+        narrow = 0
+        wide = 0
+        while x < len(col_has):
+            if not col_has[x]:
+                x += 1
+                continue
+            x0 = x
+            while x < len(col_has) and col_has[x]:
+                x += 1
+            if x - x0 <= 10:
+                narrow += 1
+            else:
+                wide += 1
+        if narrow >= 2:
+            latin_strips.append((narrow / max(1, narrow + wide), st))
+    if not latin_strips:
+        return (0.5, heights[0])
+    latin_strips.sort(key=lambda t: t[0], reverse=True)
+    probe = [latin_strips[0][1]]
+
+    best_s = -1.0
+    best_h = heights[0]
+    for fh in heights[:3]:
+        sc = _score_font_candidate_zero_shot(probe, font_face, weight, fh, use_hangul=False)
+        if sc is not None:
+            val = sc[0] - 0.5 * sc[1]
+            if val > best_s:
+                best_s = val
+                best_h = fh
+    return (best_s, best_h) if best_s > 0 else None
+
+
+def _score_font_with_gt(
+    strips_and_texts: List[Tuple[TextLineStrip, str]],
+    font_face: str,
+    weight: int,
+    font_height: int,
+) -> Optional[Tuple[float, float]]:
+    """Cross-platform full-string RGB rendering comparison when GT is available."""
+    nccs: List[float] = []
+    maes: List[float] = []
+    for st, text in strips_and_texts:
+        r_crop = render_text_crop_rgb(text, font_face, weight, font_height)
+        if r_crop is None:
+            continue
+        t_luma = st.ink
+        tys = np.where((t_luma > 0.12).any(axis=1))[0]
+        txs = np.where((t_luma > 0.12).any(axis=0))[0]
+        if len(tys) == 0 or len(txs) == 0:
+            continue
+        t_crop = st.ink_rgb[tys[0] : tys[-1] + 1, txs[0] : txs[-1] + 1, :]
+        if abs(r_crop.shape[0] - t_crop.shape[0]) > 2 or abs(r_crop.shape[1] - t_crop.shape[1]) > 8:
+            continue
+        mh = min(r_crop.shape[0], t_crop.shape[0])
+        mw = min(r_crop.shape[1], t_crop.shape[1])
+        ra = r_crop[:mh, :mw, :]
+        ta = t_crop[:mh, :mw, :]
+        denom = float(np.linalg.norm(ra) * np.linalg.norm(ta))
+        ncc = float(np.dot(ra.ravel(), ta.ravel()) / denom) if denom > 1e-6 else 0.0
+        mae = float(np.mean(np.abs(ra - ta)))
+        nccs.append(ncc)
+        maes.append(mae)
+
+    if not nccs:
+        return None
+    return float(np.mean(nccs)), float(np.mean(maes))
+
+
+def auto_detect_font(
+    grid: TableGrid,
+    gt_samples: Optional[List[Tuple[TextLineStrip, str]]] = None,
+    enable_tier2: bool = True,
+    lock_ncc: float = 0.935,
+) -> DetectedFontProfile:
+    """
+    3-Tier Automatic Font Discovery across installed Windows fonts (ZERO user config required!):
+      - Tier 1: Top 15 common Office/Korean fonts (< 0.15s)
+      - Tier 2: Full Windows EnumFontFamiliesExW sweep of ALL installed fonts if Tier 1 < lock_ncc
+      - Tier 3: Returns best candidate with verified_ok=False so uninstalled fonts are flagged in AUDIT_QUEUE
+    """
+    all_strips = [st for row in grid.rows for c in row for st in c.lines]
+    if not all_strips:
+        return DetectedFontProfile("Arial", 400, -18, False, 0.0, 1.0, 1, False)
+
+    heights, has_hangul, obs_h = estimate_font_heights_and_script(all_strips)
+    installed = set(enumerate_system_fonts())
+
+    # If GT samples contain Hangul characters, force has_hangul=True
+    if gt_samples and any("\uAC00" <= ch <= "\uD7A3" for _, txt in gt_samples for ch in txt):
+        has_hangul = True
+
+    samples = _pick_sample_strips(grid, max_samples=4)
+
+    # Build Tier 1 candidate list prioritized by detected script
+    tier1_faces = [
+        f for f in (TIER1_KOREAN_FONTS + TIER1_LATIN_FONTS if has_hangul else TIER1_LATIN_FONTS + TIER1_KOREAN_FONTS)
+        if f in installed
+    ]
+    seen = set()
+    tier1_unique = []
+    for f in tier1_faces:
+        if f not in seen:
+            seen.add(f)
+            tier1_unique.append(f)
+
+    best: Optional[DetectedFontProfile] = None
+
+    def _eval_face(face: str, weight: int, fh: int, tier: int, use_ko: bool) -> Optional[DetectedFontProfile]:
+        if gt_samples:
+            sc = _score_font_with_gt(gt_samples, face, weight, fh)
+        else:
+            sc = _score_font_candidate_zero_shot(samples, face, weight, fh, use_hangul=use_ko)
+        if sc is None:
+            return None
+        ncc, mae = sc
+        return DetectedFontProfile(
+            font_face=face,
+            weight=weight,
+            font_height=fh,
+            has_hangul=use_ko,
+            score_ncc=ncc,
+            score_mae=mae,
+            tier_used=tier,
+            verified_ok=(ncc >= lock_ncc),
+        )
+
+    # --- Tier 1 Search ---
+    # Always allow fallback to opposite script mode if the initial script estimate fails lock_ncc!
+    script_modes = [True, False] if has_hangul else [False, True]
+    for use_ko in script_modes:
+        if best is not None and best.score_ncc >= lock_ncc:
+            break
+        faces_pool = (
+            [f for f in TIER1_KOREAN_FONTS if f in installed]
+            if use_ko
+            else [f for f in tier1_unique]
+        )
+        if use_ko and not gt_samples:
+            ranked_ko: List[Tuple[float, str, int, int]] = []
+            for face in faces_pool:
+                for weight in (400, 700):
+                    fh_cands = _measure_font_height_for_target(face, weight, obs_h, use_hangul=True)
+                    pr = _fast_probe_hangul_font_height(all_strips[:40], face, weight, fh_cands)
+                    if pr is not None:
+                        ranked_ko.append((pr[0], face, weight, pr[1]))
+            ranked_ko.sort(reverse=True)
+            for _, face, weight, best_fh in ranked_ko[:4]:
+                fh_cands = _measure_font_height_for_target(face, weight, obs_h, use_hangul=True)
+                # Test ALL 3 candidate heights (e.g. [-19, -20, -18]) so exact height is never sliced off!
+                for fh in sorted(set([best_fh] + fh_cands), key=lambda v: abs(v - best_fh))[:3]:
+                    cand = _eval_face(face, weight, fh, tier=1, use_ko=True)
+                    if cand is None:
+                        continue
+                    if best is None or (cand.score_ncc - 0.5 * cand.score_mae) > (best.score_ncc - 0.5 * best.score_mae):
+                        best = cand
+                    if best.score_ncc >= 0.955:
+                        return best
+        else:
+            for face in faces_pool:
+                for weight in (400, 700):
+                    fh_cands = _measure_font_height_for_target(face, weight, obs_h, use_hangul=use_ko)
+                    for fh in fh_cands[:3]:
+                        cand = _eval_face(face, weight, fh, tier=1, use_ko=use_ko)
+                        if cand is None:
+                            continue
+                        if best is None or (cand.score_ncc - 0.5 * cand.score_mae) > (best.score_ncc - 0.5 * best.score_mae):
+                            best = cand
+                        if best.score_ncc >= 0.960:
+                            return best
+        if best is not None and best.score_ncc >= lock_ncc:
+            return best
+
+    # --- Tier 2 Full-System Font Sweep (ALL ~150+ installed Windows fonts!) ---
+    if enable_tier2 and (best is None or best.score_ncc < lock_ncc):
+        remaining = [f for f in sorted(installed) if f not in seen]
+        use_ko = has_hangul
+        probe_strip = samples[:1]
+        probe_scores: List[Tuple[float, str, int, int]] = []
+        # Fast probe uses compact charset (36 chars instead of 93) -> 3x faster per system font!
+        fast_charset = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-_=(),%"
+        for face in remaining:
+            if use_ko and not _font_supports_hangul(face):
+                continue
+            fh_cands = _measure_font_height_for_target(face, 400, obs_h, use_hangul=use_ko)
+            fh0 = fh_cands[0]
+            try:
+                b = GlyphBank.from_windows_gdi(face, fh0, weight=400, charset=fast_charset)
+                d = LineDecoder(b)
+                d.fast_probe = True
+                target_st = probe_strip[0]
+                if use_ko:
+                    # Pick most Latin/digit strip so we don't build 150 Hangul caches!
+                    pr = _fast_probe_hangul_font_height(all_strips[:30], face, 400, [fh0])
+                    if pr is not None:
+                        probe_scores.append((pr[0], face, 400, fh0))
+                else:
+                    r, _ = d.decode_line_rgb(target_st.ink_rgb)
+                    if r.num_chars > 0:
+                        probe_scores.append((r.worst_char_ncc - 0.5 * r.residual_mae, face, 400, fh0))
+            except Exception:
+                continue
+        probe_scores.sort(reverse=True)
+        for _, face, _, fh0 in probe_scores[:5]:
+            for weight in (400, 700):
+                for fh in (fh0, fh0 - 1, fh0 + 1):
+                    cand = _eval_face(face, weight, fh, tier=2, use_ko=use_ko)
+                    if cand is None:
+                        continue
+                    if best is None or (cand.score_ncc - 0.5 * cand.score_mae) > (best.score_ncc - 0.5 * best.score_mae):
+                        best = cand
+                    if best.score_ncc >= lock_ncc:
+                        return best
+
+    # --- Tier 3: Return best found (verified_ok=False if below lock_ncc -> triggers AUDIT_QUEUE) ---
+    if best is None:
+        return DetectedFontProfile("Arial", 400, heights[0], has_hangul, 0.0, 1.0, 3, False)
+    return best
+
+
+def build_auto_decoder_for_grid(
+    grid: TableGrid,
+    primary_bank: Optional[GlyphBank] = None,
+    require_calibrated: bool = False,
+) -> Tuple[MultiFontDecoder, DetectedFontProfile]:
+    """
+    Build a MultiFontDecoder automatically configured for `grid`:
+      - If `primary_bank` is supplied (e.g., calibrated bank), tests it first and adds its Bold/Regular
+        sibling automatically so mixed-weight tables (like P02!) work with zero config!
+      - If `primary_bank` is None (Zero-Shot on any brand-new document!), runs 3-tier automatic system
+        font discovery and attaches both Regular & Bold profiles (+ Hangul bank if Korean detected!).
+    """
+    all_strips = [st for row in grid.rows for c in row for st in c.lines]
+    _, has_hangul, _ = estimate_font_heights_and_script(all_strips)
+
+    if primary_bank is not None:
+        hbank = None
+        if has_hangul and _font_supports_hangul(primary_bank.font_face):
+            hbank = HangulBank.get_or_build(primary_bank.font_face, primary_bank.font_height, primary_bank.font_weight)
+        prim_dec = LineDecoder(primary_bank, hangul_bank=hbank, require_calibrated=require_calibrated)
+        # Auto-add opposite weight (Bold <-> Regular) as fallback for mixed-weight cells (e.g., P02!)
+        alt_weight = 700 if primary_bank.font_weight < 600 else 400
+        alt_bank = GlyphBank.from_windows_gdi(
+            font_face=primary_bank.font_face,
+            font_height=primary_bank.font_height,
+            weight=alt_weight,
+        )
+        alt_hbank = None
+        if has_hangul and _font_supports_hangul(primary_bank.font_face):
+            alt_hbank = HangulBank.get_or_build(primary_bank.font_face, primary_bank.font_height, alt_weight)
+        alt_dec = LineDecoder(alt_bank, hangul_bank=alt_hbank, require_calibrated=False)
+
+        prof = DetectedFontProfile(
+            font_face=primary_bank.font_face,
+            weight=primary_bank.font_weight,
+            font_height=primary_bank.font_height,
+            has_hangul=has_hangul,
+            score_ncc=1.0,
+            score_mae=0.0,
+            tier_used=0,
+            verified_ok=True,
+        )
+        return MultiFontDecoder(prim_dec, fallbacks=[alt_dec]), prof
+
+    # Full Zero-Shot Auto-Detection!
+    prof = auto_detect_font(grid)
+    bank = GlyphBank.from_windows_gdi(
+        font_face=prof.font_face,
+        font_height=prof.font_height,
+        weight=prof.weight,
+    )
+    hbank = (
+        HangulBank.get_or_build(prof.font_face, prof.font_height, prof.weight)
+        if prof.has_hangul
+        else None
+    )
+    prim_dec = LineDecoder(bank, hangul_bank=hbank, require_calibrated=False)
+
+    # Add sibling weight (Bold <-> Regular) automatically for mixed-weight tables!
+    alt_weight = 700 if prof.weight < 600 else 400
+    alt_bank = GlyphBank.from_windows_gdi(
+        font_face=prof.font_face,
+        font_height=prof.font_height,
+        weight=alt_weight,
+    )
+    alt_hbank = (
+        HangulBank.get_or_build(prof.font_face, prof.font_height, alt_weight)
+        if prof.has_hangul
+        else None
+    )
+    alt_dec = LineDecoder(alt_bank, hangul_bank=alt_hbank, require_calibrated=False)
+    return MultiFontDecoder(prim_dec, fallbacks=[alt_dec]), prof

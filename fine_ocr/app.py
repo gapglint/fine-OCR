@@ -1,0 +1,77 @@
+"""Desktop launcher: runs the local server on 127.0.0.1 and shows the UI in a native window (no browser)."""
+
+from __future__ import annotations
+
+import os
+import socket
+import sys
+import threading
+import time
+
+
+def _prepare_workdir() -> None:
+    # data/font_cache and data/*.npz are cwd-relative; point them at a writable per-user folder.
+    base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "fine_ocr")
+    os.makedirs(os.path.join(base, "data"), exist_ok=True)
+    os.chdir(base)
+    # windowed exe has no console: sys.stdout/stderr are None and logging would crash on write.
+    if sys.stdout is None or sys.stderr is None:
+        log = open(os.path.join(base, "fine_ocr.log"), "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or log
+        sys.stderr = sys.stderr or log
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class _Api:
+    """Exposed to the page as window.pywebview.api: native Save As for exports."""
+
+    def __init__(self, base_url: str):
+        self._base = base_url
+        self._window = None
+
+    def save_export(self, path: str, filename: str) -> str:
+        import urllib.request
+
+        import webview
+
+        if not path.startswith("/api/jobs/"):  # only our own export routes
+            return ""
+        save_kind = getattr(getattr(webview, "FileDialog", None), "SAVE", None) or webview.SAVE_DIALOG
+        dest = self._window.create_file_dialog(save_kind, save_filename=os.path.basename(filename))
+        if not dest:
+            return ""
+        dest = dest if isinstance(dest, str) else dest[0]
+        with urllib.request.urlopen(self._base + path) as r, open(dest, "wb") as f:
+            f.write(r.read())
+        return dest
+
+
+def main() -> None:
+    _prepare_workdir()
+    import uvicorn
+    import webview
+
+    from .web import app
+
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False))
+    threading.Thread(target=server.run, daemon=True).start()
+    while not server.started:
+        time.sleep(0.05)
+
+    base_url = f"http://127.0.0.1:{port}"
+    api = _Api(base_url)
+    api._window = webview.create_window(
+        "fine_ocr", base_url + "/", js_api=api, width=1400, height=900, min_size=(900, 600)
+    )
+    webview.start()
+    server.should_exit = True
+
+
+if __name__ == "__main__":
+    main()

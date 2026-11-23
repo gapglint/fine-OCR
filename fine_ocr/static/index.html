@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>fine_ocr</title>
+<style>
+  /* Layout: inspection bench - file bar on top, table list left, page preview / cell inspector / grid stacked right */
+  :root {
+    --bg: #eef2f2;
+    --panel: #ffffff;
+    --sunken: #f5f8f8;
+    --line: #d5dfdf;
+    --line-strong: #b7c6c6;
+    --fg: #14211f;
+    --muted: #5f716e;
+    --head-bg: #10302c;
+    --head-fg: #e8f3f1;
+    --head-muted: #9fbfba;
+    --accent: #0f766e;
+    --accent-hover: #0b5e58;
+    --accent-soft: #e0f2ef;
+    --ok: #15803d;
+    --ok-bg: #e7f6ec;
+    --warn: #c2410c;
+    --warn-bg: #fff1e6;
+    --danger: #b91c1c;
+    --sel: #b91c1c;
+    --font-ui: 'Malgun Gothic', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+    --font-data: 'Cascadia Mono', Consolas, 'D2Coding', 'Malgun Gothic', monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0d1716; --panel: #13201e; --sunken: #182826; --line: #263a37; --line-strong: #35504c;
+      --fg: #dfeae8; --muted: #8fa6a2; --head-bg: #07100f; --head-fg: #e8f3f1; --head-muted: #8fb3ad;
+      --accent: #2dd4bf; --accent-hover: #5eead4; --accent-soft: #123b36;
+      --ok: #4ade80; --ok-bg: #12301e; --warn: #fb923c; --warn-bg: #3a2010;
+      --danger: #f87171; --sel: #f87171; color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0d1716; --panel: #13201e; --sunken: #182826; --line: #263a37; --line-strong: #35504c;
+    --fg: #dfeae8; --muted: #8fa6a2; --head-bg: #07100f; --head-fg: #e8f3f1; --head-muted: #8fb3ad;
+    --accent: #2dd4bf; --accent-hover: #5eead4; --accent-soft: #123b36;
+    --ok: #4ade80; --ok-bg: #12301e; --warn: #fb923c; --warn-bg: #3a2010;
+    --danger: #f87171; --sel: #f87171; color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; font-family: var(--font-ui); font-size: 13px;
+    background: var(--bg); color: var(--fg); display: flex; flex-direction: column; overflow: hidden;
+  }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  header {
+    background: var(--head-bg); color: var(--head-fg); padding: 8px 16px; display: flex; align-items: center;
+    justify-content: space-between; gap: 12px; flex-shrink: 0; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; flex-wrap: wrap; }
+  .brand-mark { width: 22px; height: 22px; flex-shrink: 0; }
+  .brand-sub { font-weight: 400; font-size: 12px; color: var(--head-muted); }
+  .badge { font-size: 11px; font-weight: 400; color: var(--head-muted); padding: 2px 8px; border-radius: 4px; border: 1px solid var(--line-strong); font-family: var(--font-data); }
+  .exports { display: flex; gap: 6px; flex-wrap: wrap; }
+  header button { background: transparent; color: var(--head-fg); border-color: var(--head-muted); }
+  header button:hover:not(:disabled) { background: var(--accent-soft); color: var(--fg); }
+  header button.primary { background: var(--accent); color: var(--head-bg); border-color: var(--accent); }
+  header button.primary:hover:not(:disabled) { background: var(--accent-hover); color: var(--head-bg); }
+  .controls {
+    background: var(--panel); border-bottom: 1px solid var(--line); padding: 8px 16px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex-shrink: 0;
+  }
+  .dropzone {
+    border: 1.5px dashed var(--accent); background: var(--accent-soft); color: var(--accent); border-radius: 6px;
+    padding: 7px 14px; cursor: pointer; font-weight: 700; display: flex; align-items: center; gap: 8px;
+  }
+  .dropzone input { display: none; }
+  #fileNameLbl { font-weight: 600; color: var(--muted); }
+  .ctrl-group { display: flex; align-items: center; gap: 6px; }
+  .ctrl-group label { color: var(--muted); }
+  input[type="text"], select {
+    border: 1px solid var(--line-strong); border-radius: 5px; padding: 5px 8px; font: inherit; background: var(--panel); color: var(--fg);
+  }
+  button {
+    border: 1px solid var(--line-strong); background: var(--panel); color: var(--fg); padding: 5px 11px;
+    border-radius: 5px; font: inherit; font-weight: 600; cursor: pointer; transition: background .12s;
+  }
+  button:hover:not(:disabled) { background: var(--sunken); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: var(--panel); border-color: var(--accent); }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
+  button.ok { background: var(--ok); color: var(--panel); border-color: var(--ok); }
+
+  .progress-wrap {
+    background: var(--sunken); border-bottom: 1px solid var(--line); padding: 5px 16px;
+    display: flex; align-items: center; gap: 12px; font-size: 12px; flex-shrink: 0; color: var(--muted);
+  }
+  .bar-bg { width: 200px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; flex-shrink: 0; }
+  .bar-fill { height: 100%; background: var(--accent); width: 0%; transition: width .2s; }
+
+  .workspace { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+  .sidebar {
+    width: 240px; background: var(--panel); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .side-hdr, .pane-bar > span:first-child { color: var(--accent); font-weight: 700; letter-spacing: .02em; }
+  .side-hdr { padding: 9px 12px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; }
+  .side-hdr label { color: var(--muted); font-weight: 400; font-size: 12px; cursor: pointer; letter-spacing: 0; }
+  .side-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 3px; }
+  .tbl-item {
+    padding: 7px 10px; border-radius: 5px; cursor: pointer; border: 1px solid transparent;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .tbl-item:hover { background: var(--sunken); }
+  .tbl-item.active { background: var(--accent-soft); border-color: var(--accent); }
+  .tbl-dim { font-size: 11px; color: var(--muted); font-family: var(--font-data); }
+  .pill { font-size: 11px; padding: 2px 7px; border-radius: 4px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); }
+
+  .main-area { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+  .preview-pane {
+    height: 34%; min-height: 160px; background: var(--sunken); border-bottom: 1px solid var(--line);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .pane-bar {
+    background: var(--panel); border-bottom: 1px solid var(--line); padding: 5px 12px;
+    display: flex; justify-content: space-between; align-items: center; font-size: 12px; flex-shrink: 0; gap: 8px; flex-wrap: wrap;
+  }
+  .pane-tools { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  .img-scroll { flex: 1; overflow: auto; padding: 8px; text-align: center; }
+  .img-scroll img { max-width: none; box-shadow: 0 1px 6px rgba(0,0,0,.18); background: #fff; }
+  .hint { color: var(--muted); }
+
+  .inspector {
+    background: var(--panel); border-bottom: 1px solid var(--line); padding: 8px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-shrink: 0; min-height: 74px;
+  }
+  .insp-left { flex: 1; min-width: 0; }
+  .insp-meta { font-size: 12px; color: var(--muted); margin-bottom: 5px; font-variant-numeric: tabular-nums; }
+  .st-ok { color: var(--ok); font-weight: 700; }
+  .st-warn { color: var(--warn); font-weight: 700; }
+  .insp-edit { display: flex; gap: 6px; }
+  .insp-edit input { flex: 1; min-width: 0; font-family: var(--font-data); }
+  .insp-imgs { display: flex; gap: 10px; align-items: center; flex-shrink: 0; }
+  .crop-box { text-align: center; font-size: 10px; color: var(--muted); }
+  .crop-box img { display: block; max-height: 54px; max-width: 300px; image-rendering: pixelated; border: 1px solid var(--line-strong); margin-top: 2px; background: #fff; }
+
+  .table-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
+  .table-scroll { flex: 1; overflow: auto; }
+  table.grid { border-collapse: collapse; width: 100%; font-size: 12.5px; font-family: var(--font-data); font-variant-numeric: tabular-nums; }
+  table.grid th {
+    position: sticky; top: 0; background: var(--sunken); border: 1px solid var(--line-strong); color: var(--fg);
+    padding: 6px 9px; text-align: left; font-weight: 700; z-index: 2; white-space: nowrap; font-family: var(--font-ui);
+  }
+  table.grid td {
+    border: 1px solid var(--line); padding: 5px 9px; vertical-align: top; white-space: pre-wrap; cursor: pointer; max-width: 340px;
+  }
+  table.grid tr:nth-child(even) td { background: var(--sunken); }
+  table.grid td.audit-cell { background: var(--warn-bg) !important; box-shadow: inset 3px 0 0 var(--warn); }
+  table.grid td.selected { outline: 2px solid var(--sel); outline-offset: -2px; }
+  .empty-state {
+    height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    color: var(--muted); padding: 40px; text-align: center;
+  }
+  .empty-state h2 { color: var(--fg); margin: 0; font-size: 18px; text-wrap: balance; }
+  .empty-state p { margin: 0; max-width: 60ch; }
+  .legend { display: flex; gap: 12px; margin-top: 4px; }
+  .global-overlay {
+    position: fixed; inset: 0; background: var(--accent-soft); opacity: .92; border: 3px dashed var(--accent);
+    display: none; align-items: center; justify-content: center; z-index: 999; pointer-events: none;
+    font-size: 24px; font-weight: 800; color: var(--accent);
+  }
+  .global-overlay.show { display: flex; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+
+<div id="globalOverlay" class="global-overlay">여기에 PDF / 이미지 파일을 놓아주세요</div>
+
+<header>
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="var(--accent)"/><path d="M5 8.5h14M5 13h14M10 5v14" stroke="var(--head-bg)" stroke-width="1.6" fill="none"/><path d="M13.2 16.4l1.9 1.9 3.7-4.1" stroke="var(--head-bg)" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>fine_ocr</span>
+    <span class="brand-sub">PDF 표 → Excel · 틀린 셀은 반드시 표시</span>
+    <span id="backendBadge" class="badge">엔진 확인 중...</span>
+  </div>
+  <div class="exports">
+    <button id="btnXlsx" class="primary" disabled onclick="downloadFmt('xlsx')">Excel (.xlsx)</button>
+    <button id="btnCsv" disabled onclick="downloadFmt('csv')">CSV</button>
+    <button id="btnMd" disabled onclick="downloadFmt('md')">Markdown</button>
+    <button id="btnJson" disabled onclick="downloadFmt('json')">JSON</button>
+    <button id="btnAuditHtml" disabled onclick="openAuditHtml()">검수 리포트</button>
+  </div>
+</header>
+
+<div class="controls">
+  <label class="dropzone" id="dropzone">
+    <span>PDF / PNG / JPG 끌어다 놓기 또는 클릭</span>
+    <input type="file" id="fileInput" accept=".pdf,.png,.jpg,.jpeg,.bmp,.tif,.tiff">
+  </label>
+  <span id="fileNameLbl">선택된 파일 없음</span>
+
+  <div class="ctrl-group">
+    <label for="pagesInput">페이지:</label>
+    <input type="text" id="pagesInput" value="all" style="width:110px;" title="예: all, main, 4-10, 4,12,15,35">
+  </div>
+
+  <div class="ctrl-group">
+    <label for="modeSelect">모드:</label>
+    <select id="modeSelect" onchange="toggleBankSelect()">
+      <option value="auto">완전 자동 (폰트/한글 자동 감지)</option>
+      <option value="bank">캘리브레이션 뱅크 (.npz)</option>
+    </select>
+    <select id="bankSelect" style="display:none;"></select>
+  </div>
+
+  <button id="btnStart" class="primary" onclick="startExtract()" disabled>▶ 테이블 추출</button>
+  <button id="btnStop" class="danger" onclick="cancelExtract()" disabled>■ 중지</button>
+</div>
+
+<div class="progress-wrap">
+  <div class="bar-bg"><div id="progFill" class="bar-fill"></div></div>
+  <span id="statusText">PDF 또는 테이블 이미지를 끌어다 놓으세요 (영문·한글·다중 폰트·컬러 셀 완전 자동 지원).</span>
+</div>
+
+<div class="workspace">
+  <aside class="sidebar">
+    <div class="side-hdr">
+      <span>추출된 테이블 (<span id="tblCount">0</span>)</span>
+      <label>
+        <input type="checkbox" id="auditOnlyChk" onchange="renderSidebar(); renderTable();"> 검수만
+      </label>
+    </div>
+    <div id="sideList" class="side-list"></div>
+  </aside>
+
+  <main class="main-area">
+    <section class="preview-pane">
+      <div class="pane-bar">
+        <span>원본 페이지 미리보기 (클릭한 셀 빨간 박스 표시)</span>
+        <div class="pane-tools">
+          <label><input type="checkbox" id="showGridChk" checked onchange="refreshPageImage()"> 검수 박스 표시</label>
+          <button onclick="setZoom(0.75)">75%</button>
+          <button onclick="setZoom(1.0)">100%</button>
+          <button onclick="setZoom(1.5)">150%</button>
+        </div>
+      </div>
+      <div class="img-scroll" id="imgScroll">
+        <span class="hint">추출 후 원본 페이지가 여기에 표시됩니다.</span>
+      </div>
+    </section>
+
+    <section class="inspector">
+      <div class="insp-left">
+        <div id="inspMeta" class="insp-meta">아래 테이블에서 셀을 클릭하면 원본 3배 확대 및 Zero-Trust 검증 점수가 표시됩니다.</div>
+        <div class="insp-edit">
+          <input type="text" id="cellEditInput" placeholder="셀 내용 수정 (줄바꿈은 \n 입력, Enter로 저장)" disabled>
+          <button id="btnApplyEdit" class="ok" onclick="applyCellEdit()" disabled>✓ 수정 & 검수완료</button>
+        </div>
+      </div>
+      <div class="insp-imgs">
+        <div class="crop-box">원본 3x<img id="imgOrigCrop" style="display:none;"></div>
+        <div class="crop-box">Diff 히트맵<img id="imgDiffCrop" style="display:none;"></div>
+      </div>
+    </section>
+
+    <section class="table-pane">
+      <div class="pane-bar">
+        <span id="tblTitle">추출 테이블</span>
+        <div class="pane-tools">
+          <button id="btnNextAudit" onclick="jumpNextAudit()" disabled>다음 ⚠ 검수 셀 (F8)</button>
+          <button id="btnCopyTsv" onclick="copyTableTsv()" disabled>표 전체 복사 (Excel Ctrl+V)</button>
+        </div>
+      </div>
+      <div id="tableScroll" class="table-scroll">
+        <div class="empty-state">
+          <h2>PDF 또는 표 이미지를 이 창에 끌어다 놓으세요</h2>
+          <p>AI 없이 화면 폰트를 다시 그려 원본과 픽셀 단위로 대조합니다. 대조에 실패한 셀은 주황색으로 표시되니 확인 후 수정하세요.</p>
+          <div class="legend"><span class="pill ok">✓ 검증 완료</span><span class="pill warn">⚠ 검수 필요</span></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+let selectedFile = null;
+let currentJobId = null;
+let pollTimer = null;
+let tablesData = [];
+let activeIdx = null;
+let activeCell = null; // {row, col}
+let zoomRatio = 1.0;
+
+async function initInfo() {
+  try {
+    const res = await fetch('/api/info');
+    const info = await res.json();
+    document.getElementById('backendBadge').textContent = `${info.backend} · 폰트 ${info.installed_fonts_count}종`;
+    const bSel = document.getElementById('bankSelect');
+    bSel.innerHTML = '';
+    (info.banks || []).forEach(b => {
+      const opt = document.createElement('option');
+      opt.value = b; opt.textContent = b;
+      bSel.appendChild(opt);
+    });
+    if (info.default_bank) bSel.value = info.default_bank;
+  } catch (e) { console.error(e); }
+}
+
+function toggleBankSelect() {
+  const mode = document.getElementById('modeSelect').value;
+  document.getElementById('bankSelect').style.display = mode === 'bank' ? 'inline-block' : 'none';
+}
+
+function setFile(f) {
+  if (!f) return;
+  selectedFile = f;
+  document.getElementById('fileNameLbl').textContent = `${f.name} (${(f.size / 1024).toFixed(0)} KB)`;
+  document.getElementById('btnStart').disabled = false;
+  if (!f.name.toLowerCase().endsWith('.pdf')) {
+    document.getElementById('pagesInput').value = '1';
+    document.getElementById('modeSelect').value = 'auto';
+    toggleBankSelect();
+  } else {
+    document.getElementById('pagesInput').value = 'all';
+    document.getElementById('modeSelect').value = 'auto';
+    toggleBankSelect();
+  }
+}
+
+document.getElementById('fileInput').addEventListener('change', e => setFile(e.target.files[0]));
+
+// Global drag & drop anywhere on page!
+let dragDepth = 0;
+window.addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; document.getElementById('globalOverlay').classList.add('show'); });
+window.addEventListener('dragleave', e => { e.preventDefault(); dragDepth--; if (dragDepth <= 0) { dragDepth = 0; document.getElementById('globalOverlay').classList.remove('show'); } });
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => {
+  e.preventDefault(); dragDepth = 0;
+  document.getElementById('globalOverlay').classList.remove('show');
+  if (e.dataTransfer.files && e.dataTransfer.files.length > 0) setFile(e.dataTransfer.files[0]);
+});
+
+async function startExtract() {
+  if (!selectedFile) return;
+  const fd = new FormData();
+  fd.append('file', selectedFile);
+  fd.append('pages', document.getElementById('pagesInput').value.trim() || 'all');
+  fd.append('mode', document.getElementById('modeSelect').value);
+  fd.append('bank_name', document.getElementById('bankSelect').value || '');
+
+  tablesData = []; activeIdx = null; activeCell = null;
+  renderSidebar();
+  document.getElementById('btnStart').disabled = true;
+  document.getElementById('btnStop').disabled = false;
+  setExportButtons(false);
+  document.getElementById('progFill').style.width = '5%';
+  document.getElementById('statusText').textContent = '파일 업로드 및 분석 시작 중...';
+
+  const res = await fetch('/api/extract', { method: 'POST', body: fd });
+  const data = await res.json();
+  if (data.error) {
+    alert(data.error);
+    document.getElementById('btnStart').disabled = false;
+    document.getElementById('btnStop').disabled = true;
+    return;
+  }
+  currentJobId = data.job_id;
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(pollJob, 450);
+}
+
+async function cancelExtract() {
+  if (!currentJobId) return;
+  await fetch(`/api/jobs/${currentJobId}/cancel`, { method: 'POST' });
+}
+
+function setExportButtons(enabled) {
+  ['btnXlsx','btnCsv','btnMd','btnJson','btnAuditHtml','btnNextAudit','btnCopyTsv'].forEach(id => {
+    document.getElementById(id).disabled = !enabled;
+  });
+}
+
+async function pollJob() {
+  if (!currentJobId) return;
+  const res = await fetch(`/api/jobs/${currentJobId}`);
+  const st = await res.json();
+  const pct = st.total_pages > 0 ? Math.round((st.done_pages / st.total_pages) * 100) : 10;
+  document.getElementById('progFill').style.width = `${pct}%`;
+  document.getElementById('statusText').textContent = st.message || '';
+
+  const prevLen = tablesData.length;
+  tablesData = st.tables || [];
+  if (tablesData.length !== prevLen) {
+    renderSidebar();
+    if (activeIdx === null && tablesData.length > 0) selectTable(0);
+    setExportButtons(tablesData.length > 0);
+  }
+
+  if (st.status === 'done' || st.status === 'cancelled' || st.status === 'error') {
+    clearInterval(pollTimer); pollTimer = null;
+    document.getElementById('btnStart').disabled = false;
+    document.getElementById('btnStop').disabled = true;
+    if (st.status === 'done') document.getElementById('progFill').style.width = '100%';
+    renderSidebar();
+    if (activeIdx !== null) renderTable();
+    setExportButtons(tablesData.length > 0);
+  }
+}
+
+function renderSidebar() {
+  const list = document.getElementById('sideList');
+  const onlyAudit = document.getElementById('auditOnlyChk').checked;
+  document.getElementById('tblCount').textContent = tablesData.length;
+  list.innerHTML = '';
+  tablesData.forEach((t, i) => {
+    if (onlyAudit && t.audit_count === 0) return;
+    const div = document.createElement('div');
+    div.className = 'tbl-item' + (i === activeIdx ? ' active' : '');
+    div.onclick = () => selectTable(i);
+    const pill = t.audit_count === 0
+      ? `<span class="pill ok">✓ 100%</span>`
+      : `<span class="pill warn">⚠ ${t.audit_count}건</span>`;
+    div.innerHTML = `<div><b>P${String(t.page).padStart(2,'0')} 표${t.table_idx+1}</b><br><span class="tbl-dim">${t.num_rows}×${t.num_cols}</span></div>${pill}`;
+    list.appendChild(div);
+  });
+}
+
+function selectTable(idx) {
+  activeIdx = idx;
+  activeCell = null;
+  renderSidebar();
+  renderTable();
+  refreshPageImage();
+  document.getElementById('imgOrigCrop').style.display = 'none';
+  document.getElementById('imgDiffCrop').style.display = 'none';
+  document.getElementById('cellEditInput').disabled = true;
+  document.getElementById('btnApplyEdit').disabled = true;
+}
+
+function renderTable() {
+  const wrap = document.getElementById('tableScroll');
+  if (activeIdx === null || !tablesData[activeIdx]) return;
+  const t = tablesData[activeIdx];
+  const onlyAudit = document.getElementById('auditOnlyChk').checked;
+  document.getElementById('tblTitle').textContent =
+    `P${String(t.page).padStart(2,'0')} 표 ${t.table_idx+1} (${t.num_rows}행 × ${t.num_cols}열 | ${t.detected_font} | ${t.elapsed_ms}ms)`;
+
+  let html = '<table class="grid"><thead><tr>';
+  t.columns.forEach(c => { html += `<th>${esc(c)}</th>`; });
+  html += '</tr></thead><tbody>';
+
+  t.rows.forEach((row, ri) => {
+    const hasAud = row.some((txt, ci) => txt && !t.verified[ri][ci]);
+    if (onlyAudit && !hasAud) return;
+    html += '<tr>';
+    row.forEach((txt, ci) => {
+      const isAud = txt && !t.verified[ri][ci];
+      const isSel = activeCell && activeCell.row === ri && activeCell.col === ci;
+      const cls = (isAud ? 'audit-cell ' : '') + (isSel ? 'selected' : '');
+      html += `<td class="${cls}" onclick="selectCell(${ri},${ci})" ondblclick="focusEdit(${ri},${ci})">${esc(txt)}</td>`;
+    });
+    html += '</tr>';
+  });
+  html += '</tbody></table>';
+  wrap.innerHTML = html;
+}
+
+function selectCell(ri, ci) {
+  activeCell = { row: ri, col: ci };
+  const t = tablesData[activeIdx];
+  const txt = t.rows[ri][ci];
+  const ok = t.verified[ri][ci];
+  const ncc = t.worst_char_ncc[ri][ci];
+  const mae = t.worst_char_mae[ri][ci];
+  const rs = (t.reasons && t.reasons[ri] && t.reasons[ri][ci]) ? t.reasons[ri][ci].join(', ') : '';
+
+  document.getElementById('inspMeta').innerHTML =
+    `<b>[P${String(t.page).padStart(2,'0')} R${ri+1} C${ci+1}: ${esc(t.columns[ci] || '')}]</b> ` +
+    (ok ? `<span class="st-ok">✓ 검증 완료</span>` : `<span class="st-warn">⚠ 검수 필요 (${esc(rs)})</span>`) +
+    ` | WorstNCC=${ncc.toFixed(3)}, WorstMAE=${mae.toFixed(3)}`;
+
+  const inp = document.getElementById('cellEditInput');
+  inp.disabled = false;
+  inp.value = txt.replace(/\n/g, '\\n');
+  document.getElementById('btnApplyEdit').disabled = false;
+
+  if (t.has_image) {
+    const imgO = document.getElementById('imgOrigCrop');
+    imgO.src = `/api/jobs/${currentJobId}/cell_zoom/${activeIdx}/${ri}/${ci}?kind=orig&t=${Date.now()}`;
+    imgO.style.display = 'block';
+    const imgD = document.getElementById('imgDiffCrop');
+    imgD.onerror = () => { imgD.style.display = 'none'; };
+    imgD.onload = () => { imgD.style.display = 'block'; };
+    imgD.src = `/api/jobs/${currentJobId}/cell_zoom/${activeIdx}/${ri}/${ci}?kind=diff&t=${Date.now()}`;
+  }
+  renderTable();
+  refreshPageImage();
+}
+
+function focusEdit(ri, ci) {
+  selectCell(ri, ci);
+  const inp = document.getElementById('cellEditInput');
+  inp.focus(); inp.select();
+}
+
+document.getElementById('cellEditInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') applyCellEdit();
+});
+
+async function applyCellEdit() {
+  if (activeIdx === null || !activeCell || !currentJobId) return;
+  const newText = document.getElementById('cellEditInput').value.replace(/\\n/g, '\n');
+  const { row, col } = activeCell;
+  const res = await fetch(`/api/jobs/${currentJobId}/cell`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ table_idx: activeIdx, row, col, text: newText })
+  });
+  const data = await res.json();
+  if (data.ok) {
+    const t = tablesData[activeIdx];
+    t.rows[row][col] = newText;
+    t.verified[row][col] = true;
+    if (t.reasons && t.reasons[row]) t.reasons[row][col] = [];
+    t.audit_count = data.audit_count;
+    renderSidebar();
+    selectCell(row, col);
+  }
+}
+
+function refreshPageImage() {
+  const box = document.getElementById('imgScroll');
+  if (activeIdx === null || !tablesData[activeIdx]) return;
+  const t = tablesData[activeIdx];
+  if (!t.has_image) {
+    box.innerHTML = '<span class="hint">텍스트 PDF라 원본 텍스트를 그대로 추출했습니다 (미리보기 이미지 없음)</span>';
+    return;
+  }
+  const gridFlag = document.getElementById('showGridChk').checked ? '1' : '0';
+  const hl = activeCell ? `&highlight=${activeCell.row},${activeCell.col}` : '';
+  const url = `/api/jobs/${currentJobId}/page_image/${activeIdx}?grid=${gridFlag}${hl}&ts=${Date.now()}`;
+  box.innerHTML = `<img id="pageImg" src="${url}" style="width:${Math.round(zoomRatio * 100)}%;">`;
+}
+
+function setZoom(r) { zoomRatio = r; const im = document.getElementById('pageImg'); if (im) im.style.width = `${Math.round(r * 100)}%`; }
+
+function jumpNextAudit() {
+  if (!tablesData.length) return;
+  const startT = activeIdx ?? 0;
+  const startR = activeCell ? activeCell.row : 0;
+  const startC = activeCell ? activeCell.col : -1;
+  for (let dt = 0; dt <= tablesData.length; dt++) {
+    const ti = (startT + dt) % tablesData.length;
+    const t = tablesData[ti];
+    for (let r = 0; r < t.num_rows; r++) {
+      for (let c = 0; c < t.num_cols; c++) {
+        if (dt === 0 && (r < startR || (r === startR && c <= startC))) continue;
+        if (t.rows[r][c] && !t.verified[r][c]) {
+          if (ti !== activeIdx) selectTable(ti);
+          selectCell(r, c);
+          return;
+        }
+      }
+    }
+  }
+  document.getElementById('statusText').textContent = '검수할 셀이 없습니다. 모든 셀이 검증 완료 상태입니다.';
+}
+
+function copyTableTsv() {
+  if (activeIdx === null) return;
+  const t = tablesData[activeIdx];
+  const lines = [t.columns.join('\t')];
+  t.rows.forEach(r => lines.push(r.map(c => c.includes('\n') ? `"${c}"` : c).join('\t')));
+  navigator.clipboard.writeText(lines.join('\n')).then(() => {
+    document.getElementById('statusText').textContent = `P${t.page} 표 전체(${t.num_rows}행) 클립보드에 복사됨 - Excel에서 Ctrl+V`;
+  });
+}
+
+async function saveExport(fmt, ext) {
+  const url = `/api/jobs/${currentJobId}/export/${fmt}`;
+  if (!window.pywebview) { window.location.href = url; return; }
+  const base = (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'tables') + '_tables';
+  const saved = await window.pywebview.api.save_export(url, `${base}.${ext}`);
+  if (saved) document.getElementById('statusText').textContent = `저장됨: ${saved}`;
+}
+
+function downloadFmt(fmt) {
+  if (!currentJobId) return;
+  saveExport(fmt, fmt);
+}
+
+function openAuditHtml() {
+  if (!currentJobId) return;
+  if (window.pywebview) { saveExport('audit_html', 'html'); return; }
+  window.open(`/api/jobs/${currentJobId}/export/audit_html`, '_blank');
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+window.addEventListener('keydown', e => { if (e.key === 'F8') { e.preventDefault(); jumpNextAudit(); } });
+initInfo();
+</script>
+</body>
+</html>

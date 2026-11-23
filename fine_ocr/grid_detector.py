@@ -1,0 +1,529 @@
+"""Generalized deterministic table grid, multi-table, colored-cell, and 3-channel ClearType RGB strip detector."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+import numpy as np
+
+
+STANDARD_COLUMNS = [
+    "Test Seq.",
+    "Test Name",
+    "Symbol",
+    "Test Conditions unless otherwise noted",
+    "Unit",
+    "+25 Min",
+    "+25 Max",
+    "+25 PAT Min",
+    "+25 PAT Max",
+    "Software Bin",
+]
+
+# Empirically measured Windows ClearType gamma transfer exponent for bg=128 vs bg=255
+GRAY_BG_GAMMA = 1.10
+
+
+@dataclass
+class TextLineStrip:
+    """A single horizontal line of text cropped from inside a cell."""
+    y0: int  # relative to cell top
+    y1: int  # exclusive, relative to cell top
+    rgb: np.ndarray  # (h, w, 3) uint8
+    ink_rgb: np.ndarray  # (h, w, 3) float32 in [0, 1], 0=background, 1=ink (gamma-normalized!)
+    ink: np.ndarray  # (h, w) float32 in [0, 1], luminance average of ink_rgb
+    bg_luma: float = 255.0
+
+
+@dataclass
+class CellBox:
+    row_idx: int
+    col_idx: int
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    is_shaded: bool
+    is_empty: bool
+    rgb: np.ndarray
+    bg_rgb: Tuple[float, float, float] = (255.0, 255.0, 255.0)
+    lines: List[TextLineStrip] = field(default_factory=list)
+
+
+@dataclass
+class TableGrid:
+    h_lines: List[int]
+    v_lines: List[int]
+    header_row_count: int
+    num_data_rows: int
+    num_cols: int
+    section_region_y1: int
+    rows: List[List[CellBox]]  # data rows only, shape [num_data_rows][num_cols]
+    header_rows: List[List[CellBox]] = field(default_factory=list)
+
+
+def _cluster_indices(idx: np.ndarray, max_gap: int = 2) -> List[int]:
+    if len(idx) == 0:
+        return []
+    groups: List[List[int]] = [[int(idx[0])]]
+    for v in idx[1:]:
+        iv = int(v)
+        if iv <= groups[-1][-1] + max_gap:
+            groups[-1].append(iv)
+        else:
+            groups.append([iv])
+    return [int(round(float(np.mean(g)))) for g in groups]
+
+
+def normalize_cleartype_rgb(inner_rgb: np.ndarray) -> Tuple[np.ndarray, Tuple[float, float, float]]:
+    """
+    Convert an arbitrary-background RGB cell crop into gamma-normalized 3-channel ClearType ink in [0, 1].
+    Handles white (255), gray shaded (128), light gray header (229), and colored Excel fills (yellow/green/blue).
+    """
+    arr = inner_rgb.astype(np.float32)
+    # Per-channel median gives true cell background even when text covers 20-30% of the cell
+    bg_rgb = np.median(arr, axis=(0, 1))  # (3,)
+    bg_luma = float(bg_rgb.mean())
+
+    # Light text on dark background (e.g. white/red text on black header)
+    if bg_luma < 50.0:
+        # Invert: ink is brighter than dark background
+        denom = np.maximum(255.0 - bg_rgb, 1.0)
+        ink_rgb = np.clip((arr - bg_rgb[None, None, :]) / denom[None, None, :], 0.0, 1.0)
+        return ink_rgb.astype(np.float32), (float(bg_rgb[0]), float(bg_rgb[1]), float(bg_rgb[2]))
+
+    # Standard dark text on light/gray/colored background
+    # Apply ClearType gamma correction when background is significantly darker than white (e.g., bg=128)
+    gamma = GRAY_BG_GAMMA if bg_luma < 200.0 else 1.0
+    valid_ch = bg_rgb >= 55.0
+    ink_rgb = np.zeros_like(arr, dtype=np.float32)
+
+    for c in range(3):
+        if valid_ch[c]:
+            ratio = np.clip(arr[:, :, c] / float(bg_rgb[c]), 0.0, 1.0)
+            if gamma != 1.0:
+                ink_rgb[:, :, c] = np.clip(1.0 - np.power(ratio, gamma), 0.0, 1.0)
+            else:
+                ink_rgb[:, :, c] = np.clip(1.0 - ratio, 0.0, 1.0)
+
+    # For saturated colored fills (e.g. pure yellow RGB(255,255,0) where B=0),
+    # copy average contrast from valid channels into the zero-contrast channel
+    if valid_ch.any() and not valid_ch.all():
+        mean_valid = ink_rgb[:, :, valid_ch].mean(axis=2)
+        for c in range(3):
+            if not valid_ch[c]:
+                ink_rgb[:, :, c] = mean_valid
+
+    # Handle genuinely colored text (e.g. red text RGB(255,0,0) on white/yellow background in Excel tables):
+    # Unlike black ClearType text (which always has many pure-black core pixels where ch_min > 0.50),
+    # genuinely colored ink has ZERO pure-black core pixels ((ch_min > 0.50).sum() < 3)!
+    ch_max = ink_rgb.max(axis=2)
+    ch_min = ink_rgb.min(axis=2)
+    colored_ink_mask = (ch_max > 0.60) & ((ch_max - ch_min) > 0.45)
+    if colored_ink_mask.sum() > 15 and (ch_min > 0.50).sum() < 3:
+        ink_rgb = np.repeat(ch_max[:, :, None], 3, axis=2)
+
+    return ink_rgb, (float(bg_rgb[0]), float(bg_rgb[1]), float(bg_rgb[2]))
+
+
+def split_cell_lines(cell_rgb: np.ndarray, pad: int = 2) -> Tuple[List[TextLineStrip], Tuple[float, float, float]]:
+    """Split a cell image into horizontal 3-channel ClearType RGB text line strips."""
+    h, w, _ = cell_rgb.shape
+    if h <= 2 * pad + 2 or w <= 2 * pad + 2:
+        return [], (255.0, 255.0, 255.0)
+    inner = cell_rgb[pad : h - pad, pad : w - pad]
+    ink_rgb, bg_rgb = normalize_cleartype_rgb(inner)
+    ink = ink_rgb.mean(axis=2).astype(np.float32)
+    bg_luma = float(sum(bg_rgb) / 3.0)
+
+    # Zero out any thick vertical/horizontal solid border bars along inner edges (e.g. Excel thick dividers!)
+    if inner.shape[1] > 8:
+        for side in (0, 1):
+            rng = range(0, min(10, inner.shape[1] // 3)) if side == 0 else range(inner.shape[1] - 1, max(0, inner.shape[1] - 11), -1)
+            for edge_c in rng:
+                if (ink[:, edge_c] > 0.65).mean() > 0.72:
+                    ink[:, edge_c] = 0.0
+                    ink_rgb[:, edge_c, :] = 0.0
+                else:
+                    break
+    if inner.shape[0] > 4:
+        for edge_r in (0, inner.shape[0] - 1):
+            if (ink[edge_r, :] > 0.65).mean() > 0.7:
+                ink[edge_r, :] = 0.0
+                ink_rgb[edge_r, :, :] = 0.0
+
+    # A row has text ink if any pixel has ink > 0.14
+    row_has_ink = (ink > 0.14).any(axis=1)
+    ys = np.where(row_has_ink)[0]
+    if len(ys) == 0:
+        return [], bg_rgb
+
+    # Merge vertical ink runs separated by <= 3 pixels (keeps 'i'/'j' dots, '=', Hangul jamo intact)
+    spans: List[Tuple[int, int]] = []
+    s = int(ys[0])
+    prev = s
+    for y in ys[1:]:
+        iy = int(y)
+        if iy <= prev + 3:
+            prev = iy
+        else:
+            spans.append((s, prev + 1))
+            s = iy
+            prev = iy
+    spans.append((s, prev + 1))
+
+    # Split abnormally tall spans (> 25px when text lines touch vertically) at minimum horizontal projection
+    refined_spans: List[Tuple[int, int]] = []
+    for y0, y1 in spans:
+        if y1 - y0 > 26:
+            stack = [(y0, y1)]
+            while stack:
+                a, b = stack.pop()
+                if b - a <= 26:
+                    refined_spans.append((a, b))
+                    continue
+                proj = ink[a:b, :].sum(axis=1)
+                lo = max(8, (b - a) // 4)
+                hi = min((b - a) - 8, (3 * (b - a)) // 4)
+                if lo >= hi:
+                    refined_spans.append((a, b))
+                    continue
+                split_rel = lo + int(np.argmin(proj[lo:hi]))
+                split_y = a + split_rel
+                stack.append((split_y + 1, b))
+                stack.append((a, split_y))
+        else:
+            refined_spans.append((y0, y1))
+
+    refined_spans.sort(key=lambda t: t[0])
+
+    # Merge tiny floating underscore/descender slivers (height <= 3px, e.g. '_' in 'WR_DLT_LotID')
+    # that sit <= 6px below a normal text line back into that text line!
+    merged_spans: List[Tuple[int, int]] = []
+    for y0, y1 in refined_spans:
+        if merged_spans and (y1 - y0) <= 3 and (y0 - merged_spans[-1][1]) <= 6 and (y1 - merged_spans[-1][0]) <= 22:
+            merged_spans[-1] = (merged_spans[-1][0], y1)
+        else:
+            merged_spans.append((y0, y1))
+
+    strips: List[TextLineStrip] = []
+    for y0, y1 in merged_spans:
+        sub_ink = ink[y0:y1, :]
+        if sub_ink.sum() < 1.2:
+            continue
+        ya = max(0, y0 - 2)
+        yb = min(inner.shape[0], y1 + 2)
+        strips.append(
+            TextLineStrip(
+                y0=ya + pad,
+                y1=yb + pad,
+                rgb=inner[ya:yb, :].copy(),
+                ink_rgb=ink_rgb[ya:yb, :].copy(),
+                ink=ink[ya:yb, :].copy(),
+                bg_luma=bg_luma,
+            )
+        )
+    return strips, bg_rgb
+
+
+def _find_grid_lines_in_band(
+    gray: np.ndarray,
+    y_start: int,
+    y_end: int,
+    dark_thresh: float = 55.0,
+) -> Tuple[List[int], List[int]]:
+    """Detect horizontal and vertical border lines inside a vertical slice [y_start, y_end)."""
+    band = gray[y_start:y_end, :]
+    bh, bw = band.shape
+
+    # Horizontal borders: > 60% of band width is dark (or strong horizontal edge for gray Excel borders)
+    h_idx = np.where((band < dark_thresh).mean(axis=1) > 0.60)[0]
+    if len(h_idx) < 2:
+        # Fallback for gray borders (e.g. RGB(180,180,180) Excel gridlines): sharp vertical derivative
+        dy = np.abs(np.diff(band.astype(np.float32), axis=0))
+        h_idx = np.where((dy > 18.0).mean(axis=1) > 0.60)[0]
+    h_lines = [y_start + y for y in _cluster_indices(h_idx, max_gap=2)]
+    if len(h_lines) < 2:
+        return [], []
+
+    # Vertical borders spanning [h_lines[0], h_lines[-1]]
+    tbl = gray[h_lines[0] : h_lines[-1] + 1, :]
+    v_idx = np.where((tbl < dark_thresh).mean(axis=0) > 0.48)[0]
+    if len(v_idx) < 2:
+        dx = np.abs(np.diff(tbl.astype(np.float32), axis=1))
+        v_idx = np.where((dx > 18.0).mean(axis=0) > 0.48)[0]
+    v_lines = _cluster_indices(v_idx, max_gap=2)
+    return h_lines, v_lines
+
+
+def _build_table_grid(rgb: np.ndarray, h_lines: List[int], v_lines: List[int], check_clipped: bool = True) -> TableGrid:
+    H, W, _ = rgb.shape
+    gray = rgb.mean(axis=2)
+
+    if check_clipped:
+        # Handle top border clipped off by screenshot
+        if h_lines[0] > 40:
+            top_med = float(np.median(gray[max(0, h_lines[0] - 30) : h_lines[0] - 2, W // 4 : 3 * W // 4]))
+            if 215 <= top_med <= 242:
+                h_lines = [0] + h_lines
+
+        # Handle bottom border clipped off by screenshot (e.g. P35 last row 350.2),
+        # while NEVER swallowing a schematic/diagram below a finished table (e.g. P15)!
+        rem_h = H - h_lines[-1]
+        if 18 < rem_h <= 140:
+            rem = gray[h_lines[-1] + 3 : H - 1, :]
+            # Confirm vertical table borders actually continue into the clipped bottom row
+            v_check_cols = [x for x in v_lines if 0 <= x < W]
+            v_cont = float((rem[:, v_check_cols] < 85).mean()) if v_check_cols else 0.0
+            if (rem < 120).sum() > 40 and v_cont > 0.35:
+                h_lines = h_lines + [H - 1]
+
+        # Re-detect vertical borders with updated [h_lines[0], h_lines[-1]]
+        tbl_gray = gray[h_lines[0] : h_lines[-1] + 1, :]
+        v_idx = np.where((tbl_gray < 55).mean(axis=0) > 0.48)[0]
+        if len(v_idx) >= 2:
+            v_lines = _cluster_indices(v_idx, max_gap=2)
+
+        if len(v_lines) >= 2:
+            if v_lines[0] > 40:
+                left_strip = tbl_gray[:, 2 : v_lines[0] - 2]
+                if (left_strip < 120).sum() > 40:
+                    v_lines = [0] + v_lines
+            if W - v_lines[-1] > 40:
+                right_strip = tbl_gray[:, v_lines[-1] + 2 : W - 2]
+                if (right_strip < 120).sum() > 40:
+                    v_lines = v_lines + [W - 1]
+
+    # Classify leading header rows (light gray / colored header fill distinct from white body)
+    header_row_count = 0
+    for r in range(len(h_lines) - 1):
+        y0, y1 = h_lines[r], h_lines[r + 1]
+        if y1 - y0 < 8:
+            continue
+        band = gray[y0 + 2 : y1 - 2, v_lines[0] + 2 : v_lines[-1] - 2]
+        med = float(np.median(band))
+        if 205 <= med <= 243:
+            header_row_count = r + 1
+        else:
+            break
+
+    num_cols = len(v_lines) - 1
+
+    def _extract_row(r_h_idx: int, out_r_idx: int) -> List[CellBox]:
+        y0, y1 = h_lines[r_h_idx], h_lines[r_h_idx + 1]
+        row_cells: List[CellBox] = []
+        for c in range(num_cols):
+            x0, x1 = v_lines[c], v_lines[c + 1]
+            cell_rgb = rgb[y0:y1, x0:x1]
+            inner_gray = (
+                cell_rgb[2:-2, 2:-2].mean(axis=2)
+                if (y1 - y0 > 6 and x1 - x0 > 6)
+                else cell_rgb.mean(axis=2)
+            )
+            med = float(np.median(inner_gray))
+            is_shaded = med < 245.0
+            lines, bg_rgb = split_cell_lines(cell_rgb, pad=2)
+            row_cells.append(
+                CellBox(
+                    row_idx=out_r_idx,
+                    col_idx=c,
+                    x0=x0,
+                    y0=y0,
+                    x1=x1,
+                    y1=y1,
+                    is_shaded=is_shaded,
+                    is_empty=(len(lines) == 0),
+                    rgb=cell_rgb,
+                    bg_rgb=bg_rgb,
+                    lines=lines,
+                )
+            )
+        return row_cells
+
+    header_rows: List[List[CellBox]] = []
+    for r in range(header_row_count):
+        if h_lines[r + 1] - h_lines[r] >= 12:
+            header_rows.append(_extract_row(r, len(header_rows)))
+
+    data_rows: List[List[CellBox]] = []
+    for r in range(header_row_count, len(h_lines) - 1):
+        if h_lines[r + 1] - h_lines[r] < 12:
+            continue
+        data_rows.append(_extract_row(r, len(data_rows)))
+
+    return TableGrid(
+        h_lines=h_lines,
+        v_lines=v_lines,
+        header_row_count=header_row_count,
+        num_data_rows=len(data_rows),
+        num_cols=num_cols,
+        section_region_y1=h_lines[0],
+        rows=data_rows,
+        header_rows=header_rows,
+    )
+
+
+def _detect_excel_colored_table(rgb: np.ndarray) -> Optional[TableGrid]:
+    """
+    Generalized Excel / colored-spreadsheet table detector (e.g. P68 '8.0 Trim').
+    Detects light gray Excel gridlines (RGB ~204..230), black borders, and sharp colored-cell transitions!
+    """
+    H, W, _ = rgb.shape
+    arr = rgb.astype(np.float32)
+    gray = arr.mean(axis=2)
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+
+    is_grid = (gray < 60) | ((gray >= 185) & (gray <= 238) & (chroma < 14))
+    dy = np.zeros_like(gray)
+    dy[1:] = np.abs(arr[1:] - arr[:-1]).max(axis=2)
+    dx = np.zeros_like(gray)
+    dx[:, 1:] = np.abs(arr[:, 1:] - arr[:, :-1]).max(axis=2)
+
+    h_sig = is_grid | (dy > 35.0)
+    v_sig = is_grid | (dx > 35.0)
+
+    h_lines = _cluster_indices(np.where(h_sig.mean(axis=1) > 0.45)[0], max_gap=3)
+    if len(h_lines) < 3:
+        return None
+    y0, y1 = h_lines[0], h_lines[-1]
+    v_lines = _cluster_indices(np.where(v_sig[y0 : y1 + 1, :].mean(axis=0) > 0.38)[0], max_gap=4)
+    if len(v_lines) < 3:
+        return None
+
+    if v_lines[0] > 30 and (gray[y0 : y1 + 1, 2 : v_lines[0] - 2] < 150).sum() > 20:
+        v_lines = [0] + v_lines
+    if W - v_lines[-1] > 30 and (gray[y0 : y1 + 1, v_lines[-1] + 2 : W - 2] < 150).sum() > 20:
+        v_lines = v_lines + [W - 1]
+
+    valid_col_spans = [
+        (v_lines[c], v_lines[c + 1])
+        for c in range(len(v_lines) - 1)
+        if (v_lines[c + 1] - v_lines[c]) >= 14
+    ]
+    if len(valid_col_spans) < 2:
+        return None
+
+    data_rows: List[List[CellBox]] = []
+    for r in range(len(h_lines) - 1):
+        ry0, ry1 = h_lines[r], h_lines[r + 1]
+        if ry1 - ry0 < 12:
+            continue
+        row_cells: List[CellBox] = []
+        any_text = False
+        for ci, (cx0, cx1) in enumerate(valid_col_spans):
+            cell_rgb = rgb[ry0:ry1, cx0:cx1]
+            inner_gray = (
+                cell_rgb[2:-2, 2:-2].mean(axis=2)
+                if (ry1 - ry0 > 6 and cx1 - cx0 > 6)
+                else cell_rgb.mean(axis=2)
+            )
+            med = float(np.median(inner_gray))
+            lines, bg_rgb = split_cell_lines(cell_rgb, pad=1)
+            if lines:
+                any_text = True
+            row_cells.append(
+                CellBox(
+                    row_idx=len(data_rows),
+                    col_idx=ci,
+                    x0=cx0,
+                    y0=ry0,
+                    x1=cx1,
+                    y1=ry1,
+                    is_shaded=(med < 245.0),
+                    is_empty=(len(lines) == 0),
+                    rgb=cell_rgb,
+                    bg_rgb=bg_rgb,
+                    lines=lines,
+                )
+            )
+        if any_text:
+            data_rows.append(row_cells)
+
+    if not data_rows:
+        return None
+    flat_v = [valid_col_spans[0][0]] + [s[1] for s in valid_col_spans]
+    return TableGrid(
+        h_lines=h_lines,
+        v_lines=flat_v,
+        header_row_count=0,
+        num_data_rows=len(data_rows),
+        num_cols=len(valid_col_spans),
+        section_region_y1=h_lines[0],
+        rows=data_rows,
+        header_rows=[],
+    )
+
+
+def detect_tables(rgb: np.ndarray) -> List[TableGrid]:
+    """
+    Detect one or more tables on a page (supports black-bordered Word/PPT tables, multi-table pages like P02,
+    mixed JPEG+diagram pages like P15, AND colored Excel screenshots with light-gray gridlines like P68!).
+    """
+    H, W, _ = rgb.shape
+    gray = rgb.mean(axis=2)
+
+    # Find all horizontal full-width dark borders across the page
+    h_idx = np.where((gray < 55).mean(axis=1) > 0.55)[0]
+    all_h = _cluster_indices(h_idx, max_gap=2)
+
+    max_h_gap = max((all_h[i + 1] - all_h[i] for i in range(len(all_h) - 1)), default=0)
+    # If <= 3 black horizontal lines (or huge >140px gap with no black inner row borders, e.g. Excel screenshot P68),
+    # try generalized Excel colored-gridline detector when it finds a much richer grid!
+    if len(all_h) <= 3 or (len(all_h) <= 6 and max_h_gap > 140):
+        excel_tbl = _detect_excel_colored_table(rgb)
+        if excel_tbl is not None and excel_tbl.num_data_rows >= 4 and excel_tbl.num_cols >= 6:
+            return [excel_tbl]
+    if len(all_h) < 3:
+        dy = np.abs(np.diff(gray.astype(np.float32), axis=0))
+        h_idx = np.where((dy > 18.0).mean(axis=1) > 0.55)[0]
+        all_h = _cluster_indices(h_idx, max_gap=2)
+
+    if len(all_h) < 2:
+        raise ValueError(f"Could not detect table horizontal gridlines (found {len(all_h)}).")
+
+    # Partition all_h into separate vertical table groups when a gap between consecutive h_lines
+    # has NO vertical borders spanning it (e.g. P02's 2 stacked tables).
+    groups: List[List[int]] = [[all_h[0]]]
+    for y in all_h[1:]:
+        prev_y = groups[-1][-1]
+        gap = y - prev_y
+        is_table_break = False
+        if gap > 55:
+            mid = gray[prev_y + 3 : y - 3, :]
+            if mid.shape[0] > 10:
+                v_span = (mid < 60).mean(axis=0)
+                if (v_span > 0.70).sum() < 2:
+                    is_table_break = True
+        if is_table_break:
+            groups.append([y])
+        else:
+            groups[-1].append(y)
+
+    tables: List[TableGrid] = []
+    single_table = len(groups) == 1
+    for g_h in groups:
+        if len(g_h) < 2:
+            continue
+        tbl = gray[g_h[0] : g_h[-1] + 1, :]
+        v_idx = np.where((tbl < 55).mean(axis=0) > 0.48)[0]
+        if len(v_idx) < 2:
+            dx = np.abs(np.diff(tbl.astype(np.float32), axis=1))
+            v_idx = np.where((dx > 18.0).mean(axis=0) > 0.48)[0]
+        v_lines = _cluster_indices(v_idx, max_gap=2)
+        if len(v_lines) < 2:
+            continue
+        tables.append(_build_table_grid(rgb, g_h, v_lines, check_clipped=single_table))
+
+    if not tables:
+        excel_tbl = _detect_excel_colored_table(rgb)
+        if excel_tbl is not None:
+            return [excel_tbl]
+        raise ValueError("Could not detect any valid table grid on page.")
+    return tables
+
+
+def detect_table(rgb: np.ndarray) -> TableGrid:
+    """Detect the primary (largest) table on a page."""
+    tables = detect_tables(rgb)
+    return max(tables, key=lambda t: t.num_data_rows * t.num_cols)
