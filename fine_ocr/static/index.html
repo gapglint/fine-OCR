@@ -195,6 +195,7 @@
     <button id="btnMd" disabled onclick="downloadFmt('md')">Markdown</button>
     <button id="btnJson" disabled onclick="downloadFmt('json')">JSON</button>
     <button id="btnAuditHtml" disabled onclick="openAuditHtml()">검수 리포트</button>
+    <button id="btnFonts" hidden onclick="openFontFolder()" title="문서 폰트가 이 PC에 없을 때: 폰트 파일(.ttf/.otf/.ttc)을 이 폴더에 넣고 다시 추출. 설치되지 않고 이 프로그램에서만 사용됨">폰트 폴더</button>
   </div>
 </header>
 
@@ -541,8 +542,17 @@ async function applyCellEdit() {
     t.verified[row][col] = true;
     if (t.reasons && t.reasons[row]) t.reasons[row][col] = [];
     t.audit_count = data.audit_count;
+    if (data.applied_identical > 0) {
+      // the server also confirmed pixel-identical cells elsewhere: pull the updated tables
+      const st = await (await fetch(`/api/jobs/${currentJobId}`)).json();
+      tablesData = st.tables || tablesData;
+    }
     renderSidebar();
     jumpNextAudit();  // reviewed: move straight to the next cell that needs review
+    if (data.applied_identical > 0) {
+      document.getElementById('statusText').textContent =
+        `같은 이미지의 셀 ${data.applied_identical}개에도 함께 적용됨 (픽셀이 완전히 같은 셀만)`;
+    }
   }
 }
 
@@ -662,6 +672,13 @@ function openAuditHtml() {
   if (window.pywebview) { saveExport('audit_html', 'html'); return; }
   window.open(`/api/jobs/${currentJobId}/export/audit_html`, '_blank');
 }
+
+async function openFontFolder() {
+  const dir = await window.pywebview.api.open_font_folder();
+  document.getElementById('statusText').textContent =
+    `폰트 파일(.ttf/.otf/.ttc)을 넣은 뒤 다시 추출하세요 - ${dir} (설치되지 않고 이 프로그램에서만 사용)`;
+}
+window.addEventListener('pywebviewready', () => { document.getElementById('btnFonts').hidden = false; });
 
 function esc(s) {
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');

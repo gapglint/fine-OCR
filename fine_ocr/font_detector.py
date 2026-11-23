@@ -10,6 +10,7 @@ import numpy as np
 from .font_backend import (
     enumerate_system_fonts,
     font_supports_hangul as _font_supports_hangul,
+    load_user_fonts,
     measure_probe_char_height,
     render_text_crop_rgb,
 )
@@ -319,6 +320,7 @@ def auto_detect_font(
         return DetectedFontProfile("Arial", 400, -18, False, 0.0, 1.0, 1, False)
 
     heights, has_hangul, obs_h = estimate_font_heights_and_script(all_strips)
+    user_faces = load_user_fonts()  # before enumeration, so privately loaded fonts are included
     installed = set(enumerate_system_fonts())
 
     # If GT samples contain Hangul characters, force has_hangul=True
@@ -359,6 +361,26 @@ def auto_detect_font(
             tier_used=tier,
             verified_ok=(ncc >= lock_ncc),
         )
+
+    # --- Tier 0: fonts the user supplied as files (document font missing on this PC) ---
+    # Tried first and without trusting the script/size estimate: a serif Latin font can look "Hangul"
+    # to the heuristic and the height estimate can be off by a size or two. The pixel score decides.
+    for face in user_faces:
+        modes = [False, True] if _font_supports_hangul(face) else [False]
+        for use_ko in modes:
+            for weight in (400, 700):
+                fhs = set(heights)
+                for ko in (False, True):
+                    for fh in _measure_font_height_for_target(face, weight, obs_h, use_hangul=ko)[:2]:
+                        fhs.update(range(fh - 2, fh + 3))
+                for fh in sorted(fhs):
+                    cand = _eval_face(face, weight, fh, tier=0, use_ko=use_ko)
+                    if cand is None:
+                        continue
+                    if best is None or (cand.score_ncc - 0.5 * cand.score_mae) > (best.score_ncc - 0.5 * best.score_mae):
+                        best = cand
+    if best is not None and best.score_ncc >= 0.955:
+        return best
 
     # --- Tier 1 Search ---
     # Always allow fallback to opposite script mode if the initial script estimate fails lock_ncc!
@@ -457,6 +479,7 @@ def build_auto_decoder_for_grid(
     grid: TableGrid,
     primary_bank: Optional[GlyphBank] = None,
     require_calibrated: bool = False,
+    enable_tier2: bool = True,
 ) -> Tuple[MultiFontDecoder, DetectedFontProfile]:
     """
     Build a MultiFontDecoder automatically configured for `grid`:
@@ -498,7 +521,7 @@ def build_auto_decoder_for_grid(
         return MultiFontDecoder(prim_dec, fallbacks=[alt_dec]), prof
 
     # Full Zero-Shot Auto-Detection!
-    prof = auto_detect_font(grid)
+    prof = auto_detect_font(grid, enable_tier2=enable_tier2)
     bank = GlyphBank.from_windows_gdi(
         font_face=prof.font_face,
         font_height=prof.font_height,

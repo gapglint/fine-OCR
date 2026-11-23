@@ -75,6 +75,7 @@ class WebTableData:
     obs_canvases: Dict[Tuple[int, int], np.ndarray] = field(default_factory=dict)
     recon_canvases: Dict[Tuple[int, int], np.ndarray] = field(default_factory=dict)
     grid: Any = None  # kept for the self-calibration re-check pass
+    decoder: Any = None  # font decoder used for this table (re-check, on-demand diff)
 
     def audit_count(self) -> int:
         return sum(1 for r, vr in zip(self.rows, self.verified) for t, ok in zip(r, vr) if t and not ok)
@@ -138,7 +139,6 @@ class ExtractionJob:
     tables: List[WebTableData] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     created_at: float = field(default_factory=time.time)
-    decoder: Any = None  # final decoder, for on-demand diff of verified cells
 
 
 JOBS: Dict[str, ExtractionJob] = {}
@@ -161,21 +161,67 @@ def _list_available_banks() -> List[str]:
     return sorted(f for f in os.listdir(DATA_DIR) if f.endswith(".npz"))
 
 
-def _recheck_with_document_glyphs(job: ExtractionJob, dec: MultiFontDecoder, line_log: list) -> None:
+def _new_decoder(grid, primary_bank: Optional[GlyphBank], full_search: bool = True) -> Tuple[MultiFontDecoder, str]:
+    dec, prof = build_auto_decoder_for_grid(grid, primary_bank=primary_bank, enable_tier2=full_search)
+    name = (
+        f"{prof.font_face} {'Bold' if prof.weight >= 600 else 'Regular'} "
+        f"({abs(prof.font_height)}px){' +KR' if prof.has_hangul else ''}"
+    )
+    return dec, name
+
+
+def _decode_with(dec: MultiFontDecoder, grid) -> tuple:
+    log: list = []
+    rows, details = dec.decode_table(grid, keep_audit_canvases=True, line_log=log)
+    return rows, details, log
+
+
+def _verified_count(details) -> int:
+    return sum(1 for dr in details for d in dr if d.verified and d.num_chars)
+
+
+MAX_FONT_DETECTIONS = 6  # per job: font detection is the slow step (several seconds per table)
+
+
+def _font_fits(d) -> bool:
+    # the right font captured on another PC fails on brightness (MAE) only; a wrong font fails on shape
+    return d.verified or all(r.startswith("worst_char_mae") for r in d.audit_reasons)
+
+
+def _fit_ratio(details) -> float:
+    cells = [d for dr in details for d in dr if d.num_chars or not d.verified]
+    return 1.0 if len(cells) < 3 else sum(_font_fits(d) for d in cells) / len(cells)
+
+
+def _mostly_verified(details) -> bool:
+    # 0.9, not 0.5: a look-alike family (Malgun Gothic's Latin vs Segoe UI) fits about half a table
+    # and would otherwise never be challenged. Below this, only fonts already found are retried (cheap).
+    return _fit_ratio(details) >= 0.9
+
+
+FRESH_DETECTION_BELOW = 0.6  # a full font search takes minutes: only when the table clearly is another font
+
+
+def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
     """Pass 2: re-decode tables that still have review cells using glyphs learned from this document.
 
-    Only cells that failed verification are replaced; cells already verified on pass 1 are kept."""
-    pending = [t for t in job.tables if t.grid is not None and t.audit_count() > 0]
+    Each font decoder learns from its own lines. Only cells that failed verification are replaced;
+    cells already verified on pass 1 (or confirmed by the user meanwhile) are kept."""
+    pending = [t for t in job.tables if t.grid is not None and t.decoder is not None and t.audit_count() > 0]
     if not pending:
         return
     job.message = "문서 글자 학습 후 검수 셀 재확인 중..."
-    dec2 = refine_with_document_glyphs(dec, line_log)
-    if dec2 is None:
-        return
-    job.decoder = dec2
+    refined: Dict[int, Optional[MultiFontDecoder]] = {}
     for i, tbl in enumerate(pending, 1):
         if job.cancel_event.is_set():
             return
+        key = id(tbl.decoder)
+        if key not in refined:
+            refined[key] = refine_with_document_glyphs(tbl.decoder, line_log)
+        dec2 = refined[key]
+        if dec2 is None:
+            continue
+        tbl.decoder = dec2
         job.message = f"검수 셀 재확인 중... ({i}/{len(pending)})"
         todo = {
             (ri, ci)
@@ -186,8 +232,8 @@ def _recheck_with_document_glyphs(job: ExtractionJob, dec: MultiFontDecoder, lin
         rows, details = dec2.decode_table(tbl.grid, keep_audit_canvases=True, only_cells=todo)
         for ri, drow in enumerate(details):
             for ci, d in enumerate(drow):
-                if d is None:
-                    continue
+                if d is None or tbl.verified[ri][ci]:
+                    continue  # also skips a cell the user confirmed while this pass was running
                 tbl.rows[ri][ci] = rows[ri][ci]
                 tbl.verified[ri][ci] = d.verified
                 tbl.worst_char_ncc[ri][ci] = d.worst_char_ncc
@@ -208,8 +254,11 @@ def _run_job_thread(job: ExtractionJob) -> None:
             primary_bank = MultiFontBank.load(job.bank_path).primary
             job.message = f"캘리브레이션 뱅크 로드됨: {primary_bank.profile_name}"
 
-        cached_decoder: Optional[MultiFontDecoder] = None
-        cached_prof_name = ""
+        decoders: List[Tuple[MultiFontDecoder, str]] = []  # every font met so far in this job
+        cur_dec = 0
+        fresh_detections = 0
+        quick_confirmed: set = set()  # decoder indices a quick detection already re-confirmed
+        low_fit_tables = 0  # tables no available font matches (font likely missing on this PC)
         # auto mode only: lines seen on pass 1, used to learn this document's glyph pixels
         line_log: Optional[list] = [] if primary_bank is None else None
 
@@ -271,16 +320,42 @@ def _run_job_thread(job: ExtractionJob) -> None:
                         job.message = "사용자에 의해 중지됨"
                         return
                     t_tbl0 = time.perf_counter()
-                    if cached_decoder is None:
+                    if not decoders:
                         job.message = f"페이지 {pnum} 표 {tidx+1} 폰트·한글 자동 탐지 중..."
-                        cached_decoder, prof = build_auto_decoder_for_grid(grid, primary_bank=primary_bank)
-                        cached_prof_name = (
-                            f"{prof.font_face} {'Bold' if prof.weight >= 600 else 'Regular'} "
-                            f"({abs(prof.font_height)}px){' +KR' if prof.has_hangul else ''}"
-                        )
+                        decoders.append(_new_decoder(grid, primary_bank))
 
-                    col_headers = _detect_table_columns(grid, cached_decoder, content.image.rgb)
-                    rows, details = cached_decoder.decode_table(grid, keep_audit_canvases=True, line_log=line_log)
+                    # try the font that worked last; if most of the table fails, try the other known fonts,
+                    # then detect this table's font from scratch (a document may change font or size mid-way)
+                    tried: Dict[int, tuple] = {}
+                    order = [cur_dec] + [i for i in range(len(decoders)) if i != cur_dec]
+                    for i in order:
+                        tried[i] = _decode_with(decoders[i][0], grid)
+                        if _mostly_verified(tried[i][1]):
+                            break
+                    else:
+                        best_fit = max(_fit_ratio(t[1]) for t in tried.values())
+                        # 60-90% fit: quick search over common fonts (seconds); below 60%: search every
+                        # installed font (minutes), capped per job
+                        full = best_fit < FRESH_DETECTION_BELOW
+                        allowed = fresh_detections < MAX_FONT_DETECTIONS if full else cur_dec not in quick_confirmed
+                        if primary_bank is None and allowed:
+                            fresh_detections += full
+                            job.message = f"페이지 {pnum} 표 {tidx+1} 새 폰트 감지 중..."
+                            cand = _new_decoder(grid, None, full_search=full)
+                            known = [i for i, (_, n) in enumerate(decoders) if n == cand[1]]
+                            if known:
+                                quick_confirmed.update(known)  # detection agrees with a font we have: stop re-checking
+                            else:
+                                decoders.append(cand)
+                                tried[len(decoders) - 1] = _decode_with(cand[0], grid)
+                    cur_dec = max(tried, key=lambda i: _verified_count(tried[i][1]))
+                    rows, details, tbl_log = tried[cur_dec]
+                    if _fit_ratio(details) < FRESH_DETECTION_BELOW:
+                        low_fit_tables += 1
+                    if line_log is not None:
+                        line_log.extend(tbl_log)
+                    dec_used, prof_name = decoders[cur_dec]
+                    col_headers = _detect_table_columns(grid, dec_used, content.image.rgb)
                     elapsed = (time.perf_counter() - t_tbl0) * 1000.0
 
                     obs_map: Dict[Tuple[int, int], np.ndarray] = {}
@@ -298,7 +373,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             page=pnum,
                             table_idx=tidx,
                             mode="raster_font_rgb",
-                            detected_font=cached_prof_name,
+                            detected_font=prof_name,
                             columns=col_headers,
                             rows=rows,
                             verified=[[d.verified for d in dr] for dr in details],
@@ -311,20 +386,25 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             obs_canvases=obs_map,
                             recon_canvases=rec_map,
                             grid=grid,
+                            decoder=dec_used,
                         )
                     )
 
                 job.done_pages = step_i
 
-        job.decoder = cached_decoder
-        if line_log and cached_decoder is not None:
-            _recheck_with_document_glyphs(job, cached_decoder, line_log)
+        if line_log:
+            _recheck_with_document_glyphs(job, line_log)
 
         total_ne = sum(t.nonempty_count() for t in job.tables)
         total_aud = sum(t.audit_count() for t in job.tables)
         ver_pct = 100.0 * (total_ne - total_aud) / max(1, total_ne)
         job.status = "done"
-        job.message = f"완료 — {len(job.tables)}개 표, {total_ne}셀 (VERIFIED {ver_pct:.2f}%, 검수 필요 {total_aud}셀)"
+        job.message = f"완료 - {len(job.tables)}개 표, {total_ne}셀 (검증 완료 {ver_pct:.1f}%, 검수 필요 {total_aud}셀)"
+        if low_fit_tables:
+            job.message += (
+                f" · 표 {low_fit_tables}개는 맞는 폰트를 찾지 못함 - 문서 폰트가 이 PC에 없으면"
+                " '폰트 폴더'에 폰트 파일을 넣고 다시 추출하세요"
+            )
     except Exception as e:
         job.status = "error"
         job.error = str(e)
@@ -474,13 +554,13 @@ async def api_cell_zoom(request: Request) -> Response:
     if kind == "diff":
         obs = tbl.obs_canvases.get((ri, ci))
         rec = tbl.recon_canvases.get((ri, ci))
-        if (obs is None or rec is None) and job.decoder is not None and tbl.grid is not None:
+        if (obs is None or rec is None) and tbl.decoder is not None and tbl.grid is not None:
             # verified cells keep no canvases (memory): redo the comparison for this one cell on request
             try:
                 cell = tbl.grid.rows[ri][ci]
             except IndexError:
                 return Response(status_code=404)
-            line_res = [job.decoder.decode_line_rgb(st.ink_rgb, keep_canvases=True)[0] for st in cell.lines]
+            line_res = [tbl.decoder.decode_line_rgb(st.ink_rgb, keep_canvases=True)[0] for st in cell.lines]
             line_res = [r for r in line_res if r.obs_canvas_rgb is not None]
             if line_res:
                 worst = min(line_res, key=lambda r: r.worst_char_ncc - r.worst_char_mae)
@@ -496,15 +576,10 @@ async def api_cell_zoom(request: Request) -> Response:
         if not (0 <= ri < len(tbl.cell_bboxes) and 0 <= ci < len(tbl.cell_bboxes[ri])):
             return Response(status_code=404)
         x0, y0, x1, y1 = tbl.cell_bboxes[ri][ci]
-        crop = tbl.page_rgb[y0:y1, x0:x1]
-        # tight crop to the text (cell background = median colour) so the glyphs, not the padding, fill the view
-        if crop.shape[0] > 8 and crop.shape[1] > 8:
-            inner = crop[3:-3, 3:-3]  # skip the table's own border lines
-            bg = np.median(inner.reshape(-1, 3), axis=0)
-            ink = np.abs(inner.astype(np.int16) - bg).sum(axis=2) > 60
-            ys, xs = np.where(ink)
-            if len(xs):
-                crop = inner[max(0, ys.min() - 4) : ys.max() + 5, max(0, xs.min() - 4) : xs.max() + 5]
+        # tight crop to the text so the glyphs, not the padding, fill the view
+        crop = _text_crop(tbl, ri, ci)
+        if crop is None:
+            crop = tbl.page_rgb[y0:y1, x0:x1]
         im = Image.fromarray(np.ascontiguousarray(crop))
         # fixed integer 3x nearest-neighbour: the UI shows it 1:1 on device pixels, no resampling anywhere
         im = im.resize((im.width * 3, im.height * 3), Image.NEAREST)
@@ -532,7 +607,46 @@ async def api_edit_cell(request: Request) -> JSONResponse:
     tbl.rows[ri][ci] = text
     tbl.verified[ri][ci] = True
     tbl.reasons[ri][ci] = []
-    return JSONResponse({"ok": True, "audit_count": tbl.audit_count()})
+
+    # same pixels = same characters: apply the human decision to every pixel-identical review cell
+    applied = 0
+    sig = _cell_signature(tbl, ri, ci)
+    if sig is not None:
+        for other in job.tables:
+            for r2, vrow in enumerate(other.verified):
+                for c2, ok in enumerate(vrow):
+                    if not ok and _cell_signature(other, r2, c2) == sig:
+                        other.rows[r2][c2] = text
+                        other.verified[r2][c2] = True
+                        other.reasons[r2][c2] = []
+                        applied += 1
+    return JSONResponse({"ok": True, "audit_count": tbl.audit_count(), "applied_identical": applied})
+
+
+def _text_crop(tbl: WebTableData, ri: int, ci: int) -> Optional[np.ndarray]:
+    """Cell pixels trimmed to the text (border lines skipped, background = median colour)."""
+    if tbl.page_rgb is None or tbl.cell_bboxes is None:
+        return None
+    try:
+        x0, y0, x1, y1 = tbl.cell_bboxes[ri][ci]
+    except IndexError:
+        return None
+    crop = tbl.page_rgb[y0:y1, x0:x1]
+    if crop.shape[0] <= 8 or crop.shape[1] <= 8:
+        return crop
+    inner = crop[3:-3, 3:-3]  # skip the table's own border lines
+    bg = np.median(inner.reshape(-1, 3), axis=0)
+    ys, xs = np.where(np.abs(inner.astype(np.int16) - bg).sum(axis=2) > 60)
+    if not len(xs):
+        return None
+    return inner[max(0, ys.min() - 4) : ys.max() + 5, max(0, xs.min() - 4) : xs.max() + 5]
+
+
+def _cell_signature(tbl: WebTableData, ri: int, ci: int) -> Optional[Tuple[Tuple[int, ...], bytes]]:
+    crop = _text_crop(tbl, ri, ci)
+    if crop is None:
+        return None
+    return crop.shape, np.ascontiguousarray(crop).tobytes()
 
 
 async def api_export(request: Request) -> Response:

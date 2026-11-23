@@ -35,6 +35,14 @@ class _Api:
         self._base = base_url
         self._window = None
 
+    def open_font_folder(self) -> str:
+        """Fonts a document uses but this PC lacks go here; they are loaded privately, never installed."""
+        from .font_backend import USER_FONT_DIR
+
+        os.makedirs(USER_FONT_DIR, exist_ok=True)
+        os.startfile(USER_FONT_DIR)
+        return USER_FONT_DIR
+
     def save_export(self, path: str, filename: str) -> str:
         import urllib.request
 

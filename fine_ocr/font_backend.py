@@ -136,6 +136,28 @@ def _resolve_linux_font_path(font_face: str, weight: int) -> Optional[str]:
     return next(iter(fmap.values()), None)
 
 
+FONT_FILE_EXTS = (".ttf", ".otf", ".ttc")
+USER_FONT_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "fine_ocr", "fonts")
+_LOADED_USER_FONTS: Dict[str, List[str]] = {}  # file path -> family names it added
+
+
+def load_user_fonts(folder: str = USER_FONT_DIR) -> List[str]:
+    """Fonts the user dropped into `folder` (fonts a document uses but this PC lacks).
+
+    Windows: AddFontResourceExW(FR_PRIVATE) makes them usable by this process only - nothing is
+    installed. New files are picked up on every call. Returns the family names, to be tried first."""
+    if not HAS_WIN32 or not os.path.isdir(folder):
+        return sorted({f for fams in _LOADED_USER_FONTS.values() for f in fams})
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if path in _LOADED_USER_FONTS or not name.lower().endswith(FONT_FILE_EXTS):
+            continue
+        before = set(enumerate_system_fonts())
+        added = ctypes.windll.gdi32.AddFontResourceExW(path, 0x10, None)  # 0x10 = FR_PRIVATE
+        _LOADED_USER_FONTS[path] = sorted(set(enumerate_system_fonts()) - before) if added else []
+    return sorted({f for fams in _LOADED_USER_FONTS.values() for f in fams})
+
+
 def enumerate_system_fonts() -> List[str]:
     """Enumerate all installed TrueType/OpenType fonts on Windows (EnumFontFamiliesExW) or Linux (fc-list)."""
     if HAS_WIN32:

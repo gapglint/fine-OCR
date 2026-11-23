@@ -42,6 +42,10 @@ class DecodeResult:
     recon_canvas_rgb: Optional[np.ndarray] = None
 
 
+SMALL_PUNCT = ".,'`’‘"
+PUNCT_RESIDUAL_GATE = 0.35
+
+
 @dataclass
 class _VariantTemplate:
     char: str
@@ -110,7 +114,12 @@ class LineDecoder:
             def _add_variant(arr_rgb: np.ndarray, pen: float) -> None:
                 vw = int(arr_rgb.shape[1])
                 for ex in vlist_ch:
-                    if ex.ink_rgb.shape == arr_rgb.shape and float(np.mean(np.abs(ex.ink_rgb - arr_rgb))) < 0.025:
+                    if ex.ink_rgb.shape != arr_rgb.shape:
+                        continue
+                    # compare on ink pixels only: over the mostly empty patch a small glyph ('-', '.')
+                    # always looks like a duplicate and its learned shape would be thrown away
+                    m = (ex.ink_rgb.mean(axis=2) > 0.02) | (arr_rgb.mean(axis=2) > 0.02)
+                    if not m.any() or float(np.mean(np.abs(ex.ink_rgb - arr_rgb)[m])) < 0.025:
                         return
                 vt = _VariantTemplate(
                     char=ch,
@@ -609,8 +618,21 @@ class LineDecoder:
         else:
             max_unexp = float(col_unexp.sum()) if len(col_unexp) else 0.0
 
-        # Check 5 Zero-Trust Gates
+        # Small punctuation: the window gate above is too lenient for a comma's 1-2px tail, so a ','
+        # read as '.' (1,234 -> 1.234) could pass. Any clearly unexplained pixel next to it fails.
+        # Measured: real '.'/',' peak residual <= 0.15; comma passed off as '.' = 0.54.
+        punct_res = 0.0
+        resid = canvas_rgb.mean(axis=2) - recon_rgb.mean(axis=2)
+        for pl in placements:
+            if pl.char in SMALL_PUNCT:
+                x0, x1 = max(0, pl.x0 - 1), min(W, pl.x0 + pl.width + 1)
+                if x1 > x0:
+                    punct_res = max(punct_res, float(resid[:, x0:x1].max()))
+
+        # Check Zero-Trust Gates
         reasons: List[str] = []
+        if punct_res > PUNCT_RESIDUAL_GATE:
+            reasons.append(f"punct_unexplained={punct_res:.2f}>{PUNCT_RESIDUAL_GATE:.2f}")
         if worst_ncc < self.ncc_gate:
             reasons.append(f"worst_char_ncc={worst_ncc:.3f}<{self.ncc_gate:.3f}")
         if worst_mae > self.mae_gate:
