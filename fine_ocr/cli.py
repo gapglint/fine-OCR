@@ -153,7 +153,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
             content = loader.get_page_content(pnum)
 
             # Fast path: Vector embedded-text PDF! (100% exact, zero OCR needed)
-            if content.mode == "vector_tables":
+            if content.vector_tables:
                 for tidx, vt in enumerate(content.vector_tables):
                     elapsed_ms = (time.perf_counter() - tp0) * 1000.0
                     nrows = len(vt.rows)
@@ -175,9 +175,8 @@ def cmd_extract(args: argparse.Namespace) -> None:
                             "worst_char_mae": [[0.0] * len(r) for r in vt.rows],
                         }
                     )
-                continue
-
-            if content.mode != "raster" or content.image is None:
+            # a page may also hold a large image (table screenshot) next to its text tables
+            if content.image is None:
                 continue
 
             try:
@@ -243,7 +242,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
                 results.append(
                     {
                         "page": pnum,
-                        "table_idx": tidx,
+                        "table_idx": len(content.vector_tables) + tidx,
                         "mode": "raster_font_rgb",
                         "detected_font": use_prof_name,
                         "columns": col_headers,

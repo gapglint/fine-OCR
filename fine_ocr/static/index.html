@@ -493,11 +493,11 @@ function renderTable() {
   html += '</tr></thead><tbody>';
 
   t.rows.forEach((row, ri) => {
-    const hasAud = row.some((txt, ci) => txt && !t.verified[ri][ci]);
+    const hasAud = row.some((txt, ci) => !t.verified[ri][ci]);
     if (onlyAudit && !hasAud) return;
     html += '<tr>';
     row.forEach((txt, ci) => {
-      const isAud = txt && !t.verified[ri][ci];
+      const isAud = !t.verified[ri][ci];
       const isSel = activeCell && activeCell.row === ri && activeCell.col === ci;
       const cls = (isAud ? 'audit-cell ' : '') + (isSel ? 'selected' : '');
       html += `<td class="${cls}" onclick="selectCell(${ri},${ci})" ondblclick="focusEdit(${ri},${ci})">${esc(txt)}</td>`;
@@ -660,7 +660,7 @@ function jumpNextAudit() {
     for (let r = 0; r < t.num_rows; r++) {
       for (let c = 0; c < t.num_cols; c++) {
         if (dt === 0 && (r < startR || (r === startR && c <= startC))) continue;
-        if (t.rows[r][c] && !t.verified[r][c]) {
+        if (!t.verified[r][c]) {
           if (ti !== activeIdx) selectTable(ti);
           selectCell(r, c);
           return;

@@ -897,6 +897,13 @@ def _merge_line_results(line_results: List[DecodeResult], default_profile: str) 
     low_m = [m for r in line_results for m in r.low_margin_pairs]
     reasons = sorted(set(rs for r in line_results for rs in r.audit_reasons))
     verified = all(r.verified for r in line_results)
+    # A straight table rule and '___' are pixel-identical: a cell holding only underscores is far more
+    # likely a ruling-line fragment (open-sided table) than text. Found on a real census PDF.
+    # Same for a cell of only dots/commas/quotes: a speck or scan dust matches '.' (seen on a scanned PDF).
+    # A lone '-' (common "n/a" mark) stays allowed.
+    if text and set(text) <= set("_.,'`‘’\n"):
+        verified = False
+        reasons = sorted(set(reasons) | {"punct_only=rule_or_speck?"})
     # Keep worst line's canvases for visual HTML audit diff if cell failed verification
     worst_line = min(line_results, key=lambda r: r.worst_char_ncc)
     return DecodeResult(

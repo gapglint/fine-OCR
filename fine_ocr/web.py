@@ -27,7 +27,7 @@ from .font_backend import HAS_WIN32, enumerate_system_fonts
 from .font_detector import build_auto_decoder_for_grid
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import detect_tables
-from .line_decoder import MultiFontDecoder, refine_with_document_glyphs
+from .line_decoder import DecodeResult, MultiFontDecoder, refine_with_document_glyphs
 from .pdf_loader import PDFImageLoader, list_pdf_fonts, unmapped_text_reason
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -79,7 +79,8 @@ class WebTableData:
     font_fit: float = 1.0  # share of cells whose glyph shapes matched the chosen font
 
     def audit_count(self) -> int:
-        return sum(1 for r, vr in zip(self.rows, self.verified) for t, ok in zip(r, vr) if t and not ok)
+        # every unverified cell, also ones with no text (ink no font could reproduce)
+        return sum(1 for vr in self.verified for ok in vr if not ok)
 
     def nonempty_count(self) -> int:
         return sum(1 for r in self.rows for t in r if t)
@@ -203,6 +204,40 @@ def _mostly_verified(details) -> bool:
 
 
 FRESH_DETECTION_BELOW = 0.6  # a full font search takes minutes: only when the table clearly is another font
+NO_FONT_BELOW = 0.1  # best candidate fits < 10% of the sample: no usable font (scan, print, missing font)
+SAMPLE_CELLS = 16
+
+
+def _sample_cells(grid) -> set:
+    """Up to SAMPLE_CELLS non-empty cells spread over the table, for scoring font candidates cheaply."""
+    cells = [(ri, ci) for ri, row in enumerate(grid.rows) for ci, c in enumerate(row) if c.lines and not c.is_empty]
+    if len(cells) <= SAMPLE_CELLS:
+        return set(cells)
+    step = len(cells) / SAMPLE_CELLS
+    return {cells[int(k * step)] for k in range(SAMPLE_CELLS)}
+
+
+def _sample_fit(dec: MultiFontDecoder, grid, sample: set) -> float:
+    if not sample:
+        return 1.0
+    _, det = dec.decode_table(grid, only_cells=sample)
+    got = [d for dr in det for d in dr if d is not None]
+    return sum(_font_fits(d) for d in got) / max(1, len(got))
+
+
+def _no_font_result(grid) -> tuple:
+    """Every cell with ink goes to review, text left empty: no font in reach reproduces these glyphs."""
+    rows, details = [], []
+    for row in grid.rows:
+        rows.append([""] * len(row))
+        details.append([
+            DecodeResult(text="", residual_mae=1.0, confidence=0.0, num_chars=0, worst_char_ncc=0.0,
+                         worst_char_mae=1.0, verified=False, audit_reasons=["no_matching_font"])
+            if (c.lines and not c.is_empty) else
+            DecodeResult(text="", residual_mae=0.0, confidence=1.0, num_chars=0, verified=True)
+            for c in row
+        ])
+    return rows, details, []
 
 
 def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
@@ -210,7 +245,10 @@ def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
 
     Each font decoder learns from its own lines. Only cells that failed verification are replaced;
     cells already verified on pass 1 (or confirmed by the user meanwhile) are kept."""
-    pending = [t for t in job.tables if t.grid is not None and t.decoder is not None and t.audit_count() > 0]
+    pending = [
+        t for t in job.tables
+        if t.grid is not None and t.decoder is not None and t.audit_count() > 0 and t.font_fit >= NO_FONT_BELOW
+    ]  # no-font tables: learning from a wrong font's lines cannot help, skip the expensive re-decode
     if not pending:
         return
     job.message = "문서 글자 학습 후 검수 셀 재확인 중..."
@@ -261,6 +299,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
         cur_dec = 0
         fresh_detections = 0
         quick_confirmed: set = set()  # decoder indices a quick detection already re-confirmed
+        good_decoders: set = set()  # decoder indices that fitted a whole table (tried first, full decode)
         low_fit_tables = 0  # tables no available font matches (font likely missing on this PC)
         # auto mode only: lines seen on pass 1, used to learn this document's glyph pixels
         line_log: Optional[list] = [] if primary_bank is None else None
@@ -286,7 +325,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                 t0 = time.perf_counter()
                 content = loader.get_page_content(pnum)
 
-                if content.mode == "vector_tables":
+                if content.vector_tables:
                     for tidx, vt in enumerate(content.vector_tables):
                         elapsed = (time.perf_counter() - t0) * 1000.0
                         cols = vt.rows[0] if len(vt.rows) > 1 else [f"Col_{i+1}" for i in range(len(vt.rows[0]))]
@@ -307,10 +346,9 @@ def _run_job_thread(job: ExtractionJob) -> None:
                                 elapsed_ms=elapsed,
                             )
                         )
-                    job.done_pages = step_i
-                    continue
+                n_vec = len(content.vector_tables)  # raster tables on the same page are numbered after these
 
-                if content.mode != "raster" or content.image is None:
+                if content.image is None:
                     job.done_pages = step_i
                     continue
 
@@ -330,32 +368,48 @@ def _run_job_thread(job: ExtractionJob) -> None:
                         job.message = f"페이지 {pnum} 표 {tidx+1} 폰트·한글 자동 탐지 중..."
                         decoders.append(_new_decoder(grid, primary_bank))
 
-                    # try the font that worked last; if most of the table fails, try the other known fonts,
-                    # then detect this table's font from scratch (a document may change font or size mid-way)
-                    tried: Dict[int, tuple] = {}
-                    order = [cur_dec] + [i for i in range(len(decoders)) if i != cur_dec]
-                    for i in order:
-                        tried[i] = _decode_with(decoders[i][0], grid)
-                        if _mostly_verified(tried[i][1]):
-                            break
+                    # Font choice. A font that already fitted a table is tried on the whole table first. Any other
+                    # candidate (known fonts, then a fresh detection) is scored on a ~16-cell sample, and only the
+                    # winner decodes the full table: on scans or missing fonts nothing fits and full decodes of
+                    # every candidate took minutes per page.
+                    full_res = None
+                    if cur_dec in good_decoders:
+                        full_res = _decode_with(decoders[cur_dec][0], grid)
+                    if full_res is not None and _mostly_verified(full_res[1]):
+                        chosen = cur_dec
                     else:
-                        best_fit = max(_fit_ratio(t[1]) for t in tried.values())
-                        # 60-90% fit: quick search over common fonts (seconds); below 60%: search every
-                        # installed font (minutes), capped per job
-                        full = best_fit < FRESH_DETECTION_BELOW
-                        allowed = fresh_detections < MAX_FONT_DETECTIONS if full else cur_dec not in quick_confirmed
-                        if primary_bank is None and allowed:
-                            fresh_detections += full
-                            job.message = f"페이지 {pnum} 표 {tidx+1} 새 폰트 감지 중..."
-                            cand = _new_decoder(grid, None, full_search=full)
-                            known = [i for i, (_, n) in enumerate(decoders) if n == cand[1]]
-                            if known:
-                                quick_confirmed.update(known)  # detection agrees with a font we have: stop re-checking
-                            else:
-                                decoders.append(cand)
-                                tried[len(decoders) - 1] = _decode_with(cand[0], grid)
-                    cur_dec = max(tried, key=lambda i: _verified_count(tried[i][1]))
-                    rows, details, tbl_log = tried[cur_dec]
+                        sample = _sample_cells(grid)
+                        scores: Dict[int, float] = {}
+                        order = [cur_dec] + [i for i in range(len(decoders)) if i != cur_dec]
+                        for i in order:
+                            scores[i] = _sample_fit(decoders[i][0], grid, sample)
+                            if scores[i] >= 0.9:
+                                break
+                        else:
+                            best_fit = max(scores.values())
+                            # 60-90% fit: quick search over common fonts (seconds); below 60%: search every
+                            # installed font (up to a minute), capped per job
+                            full = best_fit < FRESH_DETECTION_BELOW
+                            allowed = fresh_detections < MAX_FONT_DETECTIONS if full else cur_dec not in quick_confirmed
+                            if primary_bank is None and allowed:
+                                fresh_detections += full
+                                job.message = f"페이지 {pnum} 표 {tidx+1} 새 폰트 감지 중..."
+                                cand = _new_decoder(grid, None, full_search=full)
+                                known = [i for i, (_, n) in enumerate(decoders) if n == cand[1]]
+                                if known:
+                                    quick_confirmed.update(known)  # detection agrees with a font we have
+                                else:
+                                    decoders.append(cand)
+                                    scores[len(decoders) - 1] = _sample_fit(cand[0], grid, sample)
+                        chosen = max(scores, key=scores.get)
+                        if scores[chosen] < NO_FONT_BELOW:
+                            full_res = _no_font_result(grid)  # nothing fits: review, font finder, no full decode
+                        elif full_res is None or chosen != cur_dec:
+                            full_res = _decode_with(decoders[chosen][0], grid)
+                    cur_dec = chosen
+                    rows, details, tbl_log = full_res
+                    if _mostly_verified(details):
+                        good_decoders.add(cur_dec)
                     if _fit_ratio(details) < FRESH_DETECTION_BELOW:
                         low_fit_tables += 1
                     if line_log is not None:
@@ -377,7 +431,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                     job.tables.append(
                         WebTableData(
                             page=pnum,
-                            table_idx=tidx,
+                            table_idx=n_vec + tidx,
                             mode="raster_font_rgb",
                             detected_font=prof_name,
                             columns=col_headers,
@@ -515,6 +569,8 @@ async def api_font_sample(request: Request) -> Response:
             if t and t not in first:
                 first[t] = (ri, ci)
     cells = [first[t] for t in sorted(first, key=len, reverse=True)]
+    if not cells and tbl.grid is not None:  # no font matched, so no text: take cells that have ink
+        cells = [(ri, ci) for ri, row in enumerate(tbl.grid.rows) for ci, c in enumerate(row) if c.lines][:8]
     crops = [c for c in (_text_crop(tbl, ri, ci) for ri, ci in cells[:8]) if c is not None]
     if not crops:
         return Response(status_code=404)

@@ -15,6 +15,7 @@ from PIL import Image
 
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+BIG_IMAGE_SHARE = 0.25  # an image covering this much of a page may be a table screenshot
 
 
 @dataclass
@@ -97,12 +98,17 @@ class PDFImageLoader:
         return self
 
     def _page_text_and_images(self, page_num: int):
-        """Return (embedded_text, [PdfImage]) of a 1-based page."""
+        """Return (embedded_text, [PdfImage], largest image's share of the page area) of a 1-based page."""
         assert self._doc is not None
         page = self._doc[page_num - 1]
         text = page.get_textpage().get_text_bounded().strip()
         imgs = list(page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE]))
-        return text, imgs
+        pw, ph = page.get_size()
+        share = 0.0
+        for im in imgs:
+            left, bottom, right, top = im.get_bounds()
+            share = max(share, (right - left) * (top - bottom) / max(1.0, pw * ph))
+        return text, imgs, share
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if self._doc is not None:
@@ -140,7 +146,7 @@ class PDFImageLoader:
                 height=rgb.shape[0],
             )
 
-        embedded_text, imgs = self._page_text_and_images(page_num)
+        embedded_text, imgs, _ = self._page_text_and_images(page_num)
         if not imgs:
             return None
 
@@ -169,14 +175,20 @@ class PDFImageLoader:
             pimg = self.get_page_image(page_num)
             return PageContent(page_num=page_num, mode="raster", image=pimg)
 
-        embedded_text, imgs = self._page_text_and_images(page_num)
+        embedded_text, imgs, img_share = self._page_text_and_images(page_num)
+        has_text = len(embedded_text) >= 40
+        # Text tables come from the text layer. An image is OCR'd only when it can hold a table: it covers
+        # >= 25% of the page, or the page has no text at all (screenshot / scanned page). Logos and small
+        # figures on a text page (datasheets) used to send the whole page to OCR and skip its text tables.
+        image = None
+        if imgs and (img_share >= BIG_IMAGE_SHARE or not has_text):
+            image = self.get_page_image(page_num)
 
-        # If page has substantial selectable text and no dominant full-page screenshot, extract vector tables directly!
-        if len(embedded_text) >= 40 and not imgs:
+        vtables: List[VectorTable] = []
+        if has_text:
             plumber = self._get_plumber()
             ppage = plumber.pages[page_num - 1]
             raw_tables = ppage.extract_tables() or []
-            vtables: List[VectorTable] = []
             for rt in raw_tables:
                 cleaned = [
                     [(c.strip() if isinstance(c, str) else "") for c in row]
@@ -185,25 +197,12 @@ class PDFImageLoader:
                 ]
                 if cleaned:
                     vtables.append(VectorTable(rows=cleaned))
-            if vtables:
-                return PageContent(
-                    page_num=page_num,
-                    mode="vector_tables",
-                    vector_tables=vtables,
-                    embedded_text=embedded_text,
-                )
-            return PageContent(page_num=page_num, mode="text_only", embedded_text=embedded_text)
 
-        if imgs:
-            pimg = self.get_page_image(page_num)
-            return PageContent(
-                page_num=page_num,
-                mode="raster",
-                image=pimg,
-                embedded_text=embedded_text,
-            )
-
-        return PageContent(page_num=page_num, mode="text_only", embedded_text=embedded_text)
+        # mode names the primary route; a page may carry both vector tables and an image to OCR
+        mode = "vector_tables" if vtables else ("raster" if image is not None else "text_only")
+        return PageContent(
+            page_num=page_num, mode=mode, image=image, vector_tables=vtables, embedded_text=embedded_text
+        )
 
     def list_main_table_pages(self) -> List[int]:
         """Identify all 1-based pages containing the main 10-column bordered spec table (grey header row)."""
