@@ -134,17 +134,20 @@
 
   .inspector {
     background: var(--panel); border-bottom: 1px solid var(--line); padding: 8px 14px;
-    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-shrink: 0; min-height: 74px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-shrink: 0; height: 128px;
   }
   .insp-left { flex: 1; min-width: 0; }
-  .insp-meta { font-size: 12px; color: var(--muted); margin-bottom: 5px; font-variant-numeric: tabular-nums; }
+  /* fixed geometry: the edit field and its button must not move between cells */
+  .insp-meta { font-size: 12px; color: var(--muted); margin-bottom: 5px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .st-ok { color: var(--ok); font-weight: 700; }
   .st-warn { color: var(--warn); font-weight: 700; }
   .insp-edit { display: flex; gap: 6px; }
   .insp-edit input { flex: 1; min-width: 0; font-family: var(--font-data); }
-  .insp-imgs { display: flex; gap: 10px; align-items: center; flex-shrink: 0; }
-  .crop-box { text-align: center; font-size: 10px; color: var(--muted); }
-  .crop-box img { display: block; max-height: 54px; max-width: 300px; image-rendering: pixelated; border: 1px solid var(--line-strong); margin-top: 2px; background: #fff; }
+  .insp-imgs { display: grid; grid-template-columns: 300px 300px; gap: 10px; align-items: start; flex-shrink: 0; height: 112px; }
+  .crop-box { font-size: 10px; color: var(--muted); min-width: 0; }
+  /* zoom images are never resized by the browser: JS sets the CSS size so 1 image px = 1 device px */
+  .crop-view { height: 98px; overflow: auto; margin-top: 2px; }
+  .crop-box img { display: block; max-width: none; max-height: none; image-rendering: pixelated; border: 1px solid var(--line-strong); margin-top: 2px; background: #fff; }
 
   .table-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
   .table-scroll { flex: 1; overflow: auto; }
@@ -261,8 +264,8 @@
         </div>
       </div>
       <div class="insp-imgs">
-        <div class="crop-box">원본 3x<img id="imgOrigCrop" style="display:none;"></div>
-        <div class="crop-box">Diff 히트맵<img id="imgDiffCrop" style="display:none;"></div>
+        <div class="crop-box">원본 확대 (원본 1픽셀 = 화면 3픽셀)<div class="crop-view"><img id="imgOrigCrop" style="display:none;"></div></div>
+        <div class="crop-box">차이 히트맵<div class="crop-view"><img id="imgDiffCrop" style="display:none;"></div></div>
       </div>
     </section>
 
@@ -494,15 +497,22 @@ function selectCell(ri, ci) {
 
   if (t.has_image) {
     const imgO = document.getElementById('imgOrigCrop');
+    imgO.onload = () => { fitDevicePixels(imgO); imgO.style.display = 'block'; };
     imgO.src = `/api/jobs/${currentJobId}/cell_zoom/${activeIdx}/${ri}/${ci}?kind=orig&t=${Date.now()}`;
-    imgO.style.display = 'block';
     const imgD = document.getElementById('imgDiffCrop');
     imgD.onerror = () => { imgD.style.display = 'none'; };
-    imgD.onload = () => { imgD.style.display = 'block'; };
+    imgD.onload = () => { fitDevicePixels(imgD); imgD.style.display = 'block'; };
     imgD.src = `/api/jobs/${currentJobId}/cell_zoom/${activeIdx}/${ri}/${ci}?kind=diff&t=${Date.now()}`;
   }
   renderTable();
   refreshPageImage();
+}
+
+// one image pixel -> exactly one screen pixel, whatever the Windows display scaling (125%, 150%...)
+function fitDevicePixels(img) {
+  const dpr = window.devicePixelRatio || 1;
+  img.style.width = `${img.naturalWidth / dpr}px`;
+  img.style.height = `${img.naturalHeight / dpr}px`;
 }
 
 function focusEdit(ri, ci) {

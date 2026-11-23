@@ -27,7 +27,7 @@ from .font_backend import HAS_WIN32, enumerate_system_fonts
 from .font_detector import build_auto_decoder_for_grid
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import detect_tables
-from .line_decoder import MultiFontDecoder
+from .line_decoder import MultiFontDecoder, refine_with_document_glyphs
 from .pdf_loader import PDFImageLoader
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -74,6 +74,7 @@ class WebTableData:
     cell_bboxes: Optional[List[List[Tuple[int, int, int, int]]]] = None
     obs_canvases: Dict[Tuple[int, int], np.ndarray] = field(default_factory=dict)
     recon_canvases: Dict[Tuple[int, int], np.ndarray] = field(default_factory=dict)
+    grid: Any = None  # kept for the self-calibration re-check pass
 
     def audit_count(self) -> int:
         return sum(1 for r, vr in zip(self.rows, self.verified) for t, ok in zip(r, vr) if t and not ok)
@@ -159,6 +160,45 @@ def _list_available_banks() -> List[str]:
     return sorted(f for f in os.listdir(DATA_DIR) if f.endswith(".npz"))
 
 
+def _recheck_with_document_glyphs(job: ExtractionJob, dec: MultiFontDecoder, line_log: list) -> None:
+    """Pass 2: re-decode tables that still have review cells using glyphs learned from this document.
+
+    Only cells that failed verification are replaced; cells already verified on pass 1 are kept."""
+    pending = [t for t in job.tables if t.grid is not None and t.audit_count() > 0]
+    if not pending:
+        return
+    job.message = "문서 글자 학습 후 검수 셀 재확인 중..."
+    dec2 = refine_with_document_glyphs(dec, line_log)
+    if dec2 is None:
+        return
+    for i, tbl in enumerate(pending, 1):
+        if job.cancel_event.is_set():
+            return
+        job.message = f"검수 셀 재확인 중... ({i}/{len(pending)})"
+        todo = {
+            (ri, ci)
+            for ri, vrow in enumerate(tbl.verified)
+            for ci, ok in enumerate(vrow)
+            if not ok
+        }
+        rows, details = dec2.decode_table(tbl.grid, keep_audit_canvases=True, only_cells=todo)
+        for ri, drow in enumerate(details):
+            for ci, d in enumerate(drow):
+                if d is None:
+                    continue
+                tbl.rows[ri][ci] = rows[ri][ci]
+                tbl.verified[ri][ci] = d.verified
+                tbl.worst_char_ncc[ri][ci] = d.worst_char_ncc
+                tbl.worst_char_mae[ri][ci] = d.worst_char_mae
+                tbl.reasons[ri][ci] = list(d.audit_reasons)
+                tbl.obs_canvases.pop((ri, ci), None)
+                tbl.recon_canvases.pop((ri, ci), None)
+                if d.obs_canvas_rgb is not None:
+                    tbl.obs_canvases[(ri, ci)] = d.obs_canvas_rgb
+                if d.recon_canvas_rgb is not None:
+                    tbl.recon_canvases[(ri, ci)] = d.recon_canvas_rgb
+
+
 def _run_job_thread(job: ExtractionJob) -> None:
     try:
         primary_bank: Optional[GlyphBank] = None
@@ -168,6 +208,8 @@ def _run_job_thread(job: ExtractionJob) -> None:
 
         cached_decoder: Optional[MultiFontDecoder] = None
         cached_prof_name = ""
+        # auto mode only: lines seen on pass 1, used to learn this document's glyph pixels
+        line_log: Optional[list] = [] if primary_bank is None else None
 
         with PDFImageLoader(job.file_path) as loader:
             main_pages = loader.list_main_table_pages() if job.page_spec.lower() == "main" else None
@@ -236,7 +278,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                         )
 
                     col_headers = _detect_table_columns(grid, cached_decoder, content.image.rgb)
-                    rows, details = cached_decoder.decode_table(grid, keep_audit_canvases=True)
+                    rows, details = cached_decoder.decode_table(grid, keep_audit_canvases=True, line_log=line_log)
                     elapsed = (time.perf_counter() - t_tbl0) * 1000.0
 
                     obs_map: Dict[Tuple[int, int], np.ndarray] = {}
@@ -266,10 +308,14 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             cell_bboxes=bboxes,
                             obs_canvases=obs_map,
                             recon_canvases=rec_map,
+                            grid=grid,
                         )
                     )
 
                 job.done_pages = step_i
+
+        if line_log and cached_decoder is not None:
+            _recheck_with_document_glyphs(job, cached_decoder, line_log)
 
         total_ne = sum(t.nonempty_count() for t in job.tables)
         total_aud = sum(t.audit_count() for t in job.tables)
@@ -429,7 +475,7 @@ async def api_cell_zoom(request: Request) -> Response:
             return Response(status_code=404)
         arr = _make_diff_heatmap(obs, rec)
         im = Image.fromarray(arr)
-        im = im.resize((im.width * 2, im.height * 2), Image.NEAREST)
+        im = im.resize((im.width * 3, im.height * 3), Image.NEAREST)
     else:
         if tbl.page_rgb is None or tbl.cell_bboxes is None:
             return Response(status_code=404)
@@ -438,8 +484,8 @@ async def api_cell_zoom(request: Request) -> Response:
         x0, y0, x1, y1 = tbl.cell_bboxes[ri][ci]
         crop = tbl.page_rgb[y0:y1, x0:x1]
         im = Image.fromarray(crop)
-        scale = 2 if im.height > 44 else 3
-        im = im.resize((im.width * scale, im.height * scale), Image.NEAREST)
+        # fixed integer 3x nearest-neighbour: the UI shows it 1:1 on device pixels, no resampling anywhere
+        im = im.resize((im.width * 3, im.height * 3), Image.NEAREST)
 
     buf = io.BytesIO()
     im.save(buf, format="PNG")

@@ -252,16 +252,7 @@ class GlyphBank:
         """Harvest multi-phase real-pixel RGB templates from (line ink_rgb strip, known text) pairs.
 
         Text may come from ground truth or from lines that already passed the pixel verification gates."""
-        harvested: Dict[str, List[np.ndarray]] = {}
-        for strip_rgb, line_str in pairs:
-            aligned = self._forced_align_line_rgb(strip_rgb, line_str)
-            if aligned is None:
-                continue
-            canvas_rgb, placements = aligned
-            for ch, x0, w_c, ncc in placements:
-                if ncc >= min_match_ncc:
-                    patch = canvas_rgb[:, x0 : x0 + w_c, :].copy()
-                    harvested.setdefault(ch, []).append(patch)
+        harvested = self._harvest_patches(pairs, min_match_ncc)
 
         stats: Dict[str, int] = {}
         for ch, patches in harvested.items():
@@ -279,6 +270,43 @@ class GlyphBank:
                 sample_count=len(patches),
                 extra_phases=extras,
             )
+            stats[ch] = len(patches)
+        return stats
+
+    def _harvest_patches(
+        self, pairs: List[Tuple[np.ndarray, str]], min_match_ncc: float, exclude: str = ""
+    ) -> Dict[str, List[np.ndarray]]:
+        harvested: Dict[str, List[np.ndarray]] = {}
+        for strip_rgb, line_str in pairs:
+            aligned = self._forced_align_line_rgb(strip_rgb, line_str)
+            if aligned is None:
+                continue
+            canvas_rgb, placements = aligned
+            for ch, x0, w_c, ncc in placements:
+                if ncc >= min_match_ncc and ch not in exclude:
+                    harvested.setdefault(ch, []).append(canvas_rgb[:, x0 : x0 + w_c, :].copy())
+        return harvested
+
+    def add_document_phases(
+        self,
+        pairs: List[Tuple[np.ndarray, str]],
+        exclude: str,
+        min_match_ncc: float = 0.95,
+        min_samples: int = 3,
+    ) -> Dict[str, int]:
+        """Self-calibration: append the document's own glyph pixels as extra variants.
+
+        Unlike calibrate_*, the rendered template stays primary and source stays 'gdi', so no
+        decoder bias is added and characters without samples keep competing on equal terms.
+        Look-alike characters (`exclude`) are never learned: a mis-harvested look-alike would
+        verify itself on the next pass."""
+        stats: Dict[str, int] = {}
+        for ch, patches in self._harvest_patches(pairs, min_match_ncc, exclude).items():
+            t = self.templates.get(ch)
+            if t is None or len(patches) < min_samples or any(p.shape != t.ink_rgb.shape for p in patches):
+                continue
+            primary, extras = _cluster_rgb_phases(patches, max_clusters=3)
+            t.extra_phases = list(t.extra_phases or []) + [primary] + extras
             stats[ch] = len(patches)
         return stats
 

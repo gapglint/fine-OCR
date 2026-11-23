@@ -892,6 +892,39 @@ def _merge_line_results(line_results: List[DecodeResult], default_profile: str) 
     )
 
 
+# Characters never learned from the document: a mis-harvested look-alike would verify itself on pass 2.
+LOOKALIKE_CHARS = "Il1|!O0"
+
+
+def refine_with_document_glyphs(
+    dec: "MultiFontDecoder", line_log: List[Tuple[np.ndarray, DecodeResult]], max_lines: int = 400
+) -> Optional["MultiFontDecoder"]:
+    """Self-calibration pass: learn this document's own glyph pixels from lines whose shape is already proven.
+
+    A line qualifies when it decoded with the primary font and failed no gate except per-glyph MAE
+    (brightness), i.e. every glyph shape matched (NCC), nothing was left unexplained and no
+    alternative was close. Learned pixels are added as extra variants next to the rendered templates;
+    all verification gates on the second pass stay exactly as strict."""
+    prim = dec.primary.bank.profile_name
+    usable = [
+        (rgb, res)
+        for rgb, res in line_log
+        if res.text
+        and res.font_profile == prim
+        and all(r.startswith("worst_char_mae") for r in res.audit_reasons)
+    ]
+    # forced alignment is the slow part: brightness-failing lines first (they hold the glyphs to learn), then a cap
+    usable.sort(key=lambda p: p[1].verified)
+    pairs = [(rgb, res.text) for rgb, res in usable[:max_lines]]
+    if not pairs or not dec.primary.bank.add_document_phases(pairs, exclude=LOOKALIKE_CHARS, min_match_ncc=0.72):
+        return None
+    p = dec.primary
+    return MultiFontDecoder(
+        LineDecoder(p.bank, hangul_bank=p.hangul_bank, require_calibrated=p.require_calibrated),
+        fallbacks=dec.fallbacks,
+    )
+
+
 class MultiFontDecoder:
     """
     Wraps a primary LineDecoder plus automatic fallback decoders (e.g., Bold, Korean, other font families/sizes).
@@ -922,17 +955,26 @@ class MultiFontDecoder:
         return best_res, best_y
 
     def decode_table(
-        self, grid: TableGrid, keep_audit_canvases: bool = False
+        self,
+        grid: TableGrid,
+        keep_audit_canvases: bool = False,
+        line_log: Optional[List[Tuple[np.ndarray, DecodeResult]]] = None,
+        only_cells: Optional[set] = None,
     ) -> Tuple[List[List[str]], List[List[DecodeResult]]]:
+        """only_cells: decode just these (row, col) cells; others come back as ("", None)."""
         texts: List[List[str]] = []
         details: List[List[DecodeResult]] = []
 
-        for row in grid.rows:
+        for ri, row in enumerate(grid.rows):
             row_t: List[str] = []
             row_d: List[DecodeResult] = []
             row_base_y_in_cell: Optional[int] = None
 
-            for cell in row:
+            for ci, cell in enumerate(row):
+                if only_cells is not None and (ri, ci) not in only_cells:
+                    row_t.append("")
+                    row_d.append(None)
+                    continue
                 if cell.is_empty or not cell.lines:
                     row_t.append("")
                     row_d.append(
@@ -956,6 +998,8 @@ class MultiFontDecoder:
                     res, used_y_off = self.decode_line_rgb(
                         strip.ink_rgb, hint_y_off=hint, keep_canvases=keep_audit_canvases
                     )
+                    if line_log is not None:
+                        line_log.append((strip.ink_rgb, res))
                     if is_single and row_base_y_in_cell is None and res.verified and res.font_profile == self.primary.bank.profile_name:
                         row_base_y_in_cell = strip.y0 + (self.primary.baseline_y - used_y_off)
                     if res.text or not res.verified:
