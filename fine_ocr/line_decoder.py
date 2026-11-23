@@ -750,9 +750,12 @@ class LineDecoder:
             ), 0
 
         best_y, best_canvas, best_pls, best_lm, best_m = _finalize(best)
+        # every glyph shape matched and only brightness (MAE) failed: the baseline is right, so the wide
+        # baseline search and the stretched-scanline repair below cannot help - skip them (pass 1 speed)
+        shape_ok = bool(best_m[7]) and all(r.startswith("worst_char_mae") for r in best_m[7])
 
         # Fallback 1: wider vertical baseline search if not verified (skipped during fast font probing)
-        if not self.fast_probe and not best_m[6]:
+        if not self.fast_probe and not best_m[6] and not shape_ok:
             tried = set(fast_cands)
             wide_cands = [y for y in range(est_y0 - 4, est_y0 + 7) if y not in tried]
             alt = self._decode_trimmed_rgb(sub, wide_cands)
@@ -762,7 +765,7 @@ class LineDecoder:
                     best_y, best_canvas, best_pls, best_lm, best_m = ay, ac, apls, alm, am
 
         # Fallback 2: duplicate scanline removal if still not verified (e.g. 14px vertically stretched row!)
-        if not self.fast_probe and not best_m[6]:
+        if not self.fast_probe and not best_m[6] and not shape_ok:
             dups = self._find_duplicate_scanlines_rgb(sub)
             for dy in dups:
                 sub_fixed = np.delete(sub, dy, axis=0)
@@ -778,7 +781,7 @@ class LineDecoder:
                         best_y, best_canvas, best_pls, best_lm, best_m = ay, ac, apls, alm, am
 
         # Fallback 3: duplicate vertical column removal if still not verified (e.g. P35 horizontal 1px stretch!)
-        if not self.fast_probe and not best_m[6]:
+        if not self.fast_probe and not best_m[6] and not shape_ok:
             dup_cols = self._find_duplicate_columns_rgb(sub)
             for dx in dup_cols[:12]:
                 sub_fixed = np.delete(sub, dx, axis=1)
@@ -920,7 +923,7 @@ PIXEL_TWINS = "Il|"
 
 
 def refine_with_document_glyphs(
-    dec: "MultiFontDecoder", line_log: List[Tuple[np.ndarray, DecodeResult]], max_lines: int = 400
+    dec: "MultiFontDecoder", line_log: List[tuple], max_lines: int = 400
 ) -> Optional["MultiFontDecoder"]:
     """Self-calibration pass: learn this document's own glyph pixels from lines whose shape is already proven.
 
@@ -933,17 +936,17 @@ def refine_with_document_glyphs(
     rebuilt: List[LineDecoder] = []
     for d in [dec.primary] + dec.fallbacks:
         name = d.bank.profile_name
-        mine = [(rgb, res) for rgb, res in line_log if res.text and res.font_profile == name]
+        mine = [(e[0], e[1], e[2] if len(e) > 2 else None) for e in line_log if e[1].text and e[1].font_profile == name]
         # brightness-only failures: shapes proven, but look-alikes (I l 1 | ! O 0) are not learned from them -
         # a mis-harvested look-alike would verify itself on the next pass
         mae_only = [
-            (rgb, res.text, LOOKALIKE_CHARS)
-            for rgb, res in mine
+            (rgb, res.text, LOOKALIKE_CHARS, y)
+            for rgb, res, y in mine
             if not res.verified and all(r.startswith("worst_char_mae") for r in res.audit_reasons)
         ]
         # fully verified lines (every gate incl. MAE and margin passed): 1 0 O ! may be learned there; I l | never,
         # they are pixel-identical at small sizes and only spacing tells them apart
-        verified = [(rgb, res.text, PIXEL_TWINS) for rgb, res in mine if res.verified]
+        verified = [(rgb, res.text, PIXEL_TWINS, y) for rgb, res, y in mine if res.verified]
         # forced alignment is the slow part: cap both sets
         pairs = mae_only[:max_lines] + verified[: max_lines // 2]
         if pairs and d.bank.add_document_phases(pairs, exclude="", min_match_ncc=0.72):
@@ -988,7 +991,7 @@ class MultiFontDecoder:
         self,
         grid: TableGrid,
         keep_audit_canvases: bool = False,
-        line_log: Optional[List[Tuple[np.ndarray, DecodeResult]]] = None,
+        line_log: Optional[List[tuple]] = None,  # (strip ink_rgb, DecodeResult, y offset used)
         only_cells: Optional[set] = None,
     ) -> Tuple[List[List[str]], List[List[DecodeResult]]]:
         """only_cells: decode just these (row, col) cells; others come back as ("", None)."""
@@ -1029,7 +1032,7 @@ class MultiFontDecoder:
                         strip.ink_rgb, hint_y_off=hint, keep_canvases=keep_audit_canvases
                     )
                     if line_log is not None:
-                        line_log.append((strip.ink_rgb, res))
+                        line_log.append((strip.ink_rgb, res, used_y_off))
                     if is_single and row_base_y_in_cell is None and res.verified and res.font_profile == self.primary.bank.profile_name:
                         row_base_y_in_cell = strip.y0 + (self.primary.baseline_y - used_y_off)
                     if res.text or not res.verified:

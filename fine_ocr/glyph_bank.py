@@ -277,12 +277,14 @@ class GlyphBank:
     def _harvest_patches(
         self, pairs: List[Tuple[np.ndarray, str]], min_match_ncc: float, exclude: str = ""
     ) -> Dict[str, List[np.ndarray]]:
-        """pairs: (strip, text) or (strip, text, per-line exclude) - a per-line value overrides `exclude`."""
+        """pairs: (strip, text[, per-line exclude[, known y offset]]) - a per-line exclude overrides `exclude`;
+        a known y offset (from the decode that produced the text) skips the vertical search."""
         harvested: Dict[str, List[np.ndarray]] = {}
         for pair in pairs:
             strip_rgb, line_str = pair[0], pair[1]
             excl = pair[2] if len(pair) > 2 else exclude
-            aligned = self._forced_align_line_rgb(strip_rgb, line_str)
+            y_hint = pair[3] if len(pair) > 3 else None
+            aligned = self._forced_align_line_rgb(strip_rgb, line_str, y_hint=y_hint)
             if aligned is None:
                 continue
             canvas_rgb, placements = aligned
@@ -314,7 +316,7 @@ class GlyphBank:
         return stats
 
     def _forced_align_line_rgb(
-        self, strip_rgb: np.ndarray, text: str
+        self, strip_rgb: np.ndarray, text: str, y_hint: Optional[int] = None
     ) -> Optional[Tuple[np.ndarray, List[Tuple[str, int, int, float]]]]:
         """Forced-align a known ground-truth string onto a 3-channel ClearType RGB line strip."""
         chars = [c for c in text if c != " "]
@@ -344,7 +346,8 @@ class GlyphBank:
         if len(ry) == 0:
             return None
         est_y0 = self.baseline_y - int(ry[-1])
-        y_offsets = range(est_y0 - 4, est_y0 + 6)
+        # 3 instead of 10 offsets when the decoder already found the line's baseline (most of the learning time)
+        y_offsets = range(y_hint - 1, y_hint + 2) if y_hint is not None else range(est_y0 - 4, est_y0 + 6)
 
         best_overall = None
         for y_off in y_offsets:
