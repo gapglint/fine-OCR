@@ -995,52 +995,58 @@ class MultiFontDecoder:
         only_cells: Optional[set] = None,
     ) -> Tuple[List[List[str]], List[List[DecodeResult]]]:
         """only_cells: decode just these (row, col) cells; others come back as ("", None)."""
-        texts: List[List[str]] = []
-        details: List[List[DecodeResult]] = []
+        # rows are independent (the baseline hint is per row); a thread pool was tried and gave nothing (GIL)
+        out = [
+            self._decode_row(ri, row, keep_audit_canvases, line_log is not None, only_cells)
+            for ri, row in enumerate(grid.rows)
+        ]
+        if line_log is not None:
+            for _, _, log in out:
+                line_log.extend(log)
+        return [t for t, _, _ in out], [d for _, d, _ in out]
 
-        for ri, row in enumerate(grid.rows):
-            row_t: List[str] = []
-            row_d: List[DecodeResult] = []
-            row_base_y_in_cell: Optional[int] = None
+    def _decode_row(self, ri: int, row, keep_audit_canvases: bool, want_log: bool, only_cells: Optional[set]):
+        line_log: Optional[list] = [] if want_log else None
+        row_t: List[str] = []
+        row_d: List[DecodeResult] = []
+        row_base_y_in_cell: Optional[int] = None
 
-            for ci, cell in enumerate(row):
-                if only_cells is not None and (ri, ci) not in only_cells:
-                    row_t.append("")
-                    row_d.append(None)
-                    continue
-                if cell.is_empty or not cell.lines:
-                    row_t.append("")
-                    row_d.append(
-                        DecodeResult(
-                            text="",
-                            residual_mae=0.0,
-                            confidence=1.0,
-                            num_chars=0,
-                            verified=True,
-                            font_profile=self.primary.bank.profile_name,
-                        )
+        for ci, cell in enumerate(row):
+            if only_cells is not None and (ri, ci) not in only_cells:
+                row_t.append("")
+                row_d.append(None)
+                continue
+            if cell.is_empty or not cell.lines:
+                row_t.append("")
+                row_d.append(
+                    DecodeResult(
+                        text="",
+                        residual_mae=0.0,
+                        confidence=1.0,
+                        num_chars=0,
+                        verified=True,
+                        font_profile=self.primary.bank.profile_name,
                     )
-                    continue
+                )
+                continue
 
-                line_results: List[DecodeResult] = []
-                is_single = len(cell.lines) == 1
-                for strip in cell.lines:
-                    hint = None
-                    if is_single and row_base_y_in_cell is not None:
-                        hint = self.primary.baseline_y - (row_base_y_in_cell - strip.y0)
-                    res, used_y_off = self.decode_line_rgb(
-                        strip.ink_rgb, hint_y_off=hint, keep_canvases=keep_audit_canvases
-                    )
-                    if line_log is not None:
-                        line_log.append((strip.ink_rgb, res, used_y_off))
-                    if is_single and row_base_y_in_cell is None and res.verified and res.font_profile == self.primary.bank.profile_name:
-                        row_base_y_in_cell = strip.y0 + (self.primary.baseline_y - used_y_off)
-                    if res.text or not res.verified:
-                        line_results.append(res)
+            line_results: List[DecodeResult] = []
+            is_single = len(cell.lines) == 1
+            for strip in cell.lines:
+                hint = None
+                if is_single and row_base_y_in_cell is not None:
+                    hint = self.primary.baseline_y - (row_base_y_in_cell - strip.y0)
+                res, used_y_off = self.decode_line_rgb(
+                    strip.ink_rgb, hint_y_off=hint, keep_canvases=keep_audit_canvases
+                )
+                if line_log is not None:
+                    line_log.append((strip.ink_rgb, res, used_y_off))
+                if is_single and row_base_y_in_cell is None and res.verified and res.font_profile == self.primary.bank.profile_name:
+                    row_base_y_in_cell = strip.y0 + (self.primary.baseline_y - used_y_off)
+                if res.text or not res.verified:
+                    line_results.append(res)
 
-                merged = _merge_line_results(line_results, self.primary.bank.profile_name)
-                row_t.append(merged.text)
-                row_d.append(merged)
-            texts.append(row_t)
-            details.append(row_d)
-        return texts, details
+            merged = _merge_line_results(line_results, self.primary.bank.profile_name)
+            row_t.append(merged.text)
+            row_d.append(merged)
+        return row_t, row_d, line_log or []

@@ -2,6 +2,13 @@
 
 __version__ = "0.2.0"
 
+import os as _os
+
+# Template matching uses many small matrices: multi-threaded BLAS only adds overhead here
+# (measured 25.8s -> 19.9s on 3 dense pages). Must be set before numpy loads; user settings win.
+for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    _os.environ.setdefault(_v, "1")
+
 from .pdf_loader import PDFImageLoader, PageImage, PageContent
 from .grid_detector import detect_table, detect_tables, TableGrid, CellBox, TextLineStrip
 from .glyph_bank import GlyphBank, GlyphTemplate, MultiFontBank, shift_cleartype_rgb
