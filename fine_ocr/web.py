@@ -138,6 +138,7 @@ class ExtractionJob:
     tables: List[WebTableData] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     created_at: float = field(default_factory=time.time)
+    decoder: Any = None  # final decoder, for on-demand diff of verified cells
 
 
 JOBS: Dict[str, ExtractionJob] = {}
@@ -171,6 +172,7 @@ def _recheck_with_document_glyphs(job: ExtractionJob, dec: MultiFontDecoder, lin
     dec2 = refine_with_document_glyphs(dec, line_log)
     if dec2 is None:
         return
+    job.decoder = dec2
     for i, tbl in enumerate(pending, 1):
         if job.cancel_event.is_set():
             return
@@ -314,6 +316,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
 
                 job.done_pages = step_i
 
+        job.decoder = cached_decoder
         if line_log and cached_decoder is not None:
             _recheck_with_document_glyphs(job, cached_decoder, line_log)
 
@@ -471,6 +474,17 @@ async def api_cell_zoom(request: Request) -> Response:
     if kind == "diff":
         obs = tbl.obs_canvases.get((ri, ci))
         rec = tbl.recon_canvases.get((ri, ci))
+        if (obs is None or rec is None) and job.decoder is not None and tbl.grid is not None:
+            # verified cells keep no canvases (memory): redo the comparison for this one cell on request
+            try:
+                cell = tbl.grid.rows[ri][ci]
+            except IndexError:
+                return Response(status_code=404)
+            line_res = [job.decoder.decode_line_rgb(st.ink_rgb, keep_canvases=True)[0] for st in cell.lines]
+            line_res = [r for r in line_res if r.obs_canvas_rgb is not None]
+            if line_res:
+                worst = min(line_res, key=lambda r: r.worst_char_ncc - r.worst_char_mae)
+                obs, rec = worst.obs_canvas_rgb, worst.recon_canvas_rgb
         if obs is None or rec is None:
             return Response(status_code=404)
         arr = _make_diff_heatmap(obs, rec)
@@ -483,7 +497,15 @@ async def api_cell_zoom(request: Request) -> Response:
             return Response(status_code=404)
         x0, y0, x1, y1 = tbl.cell_bboxes[ri][ci]
         crop = tbl.page_rgb[y0:y1, x0:x1]
-        im = Image.fromarray(crop)
+        # tight crop to the text (cell background = median colour) so the glyphs, not the padding, fill the view
+        if crop.shape[0] > 8 and crop.shape[1] > 8:
+            inner = crop[3:-3, 3:-3]  # skip the table's own border lines
+            bg = np.median(inner.reshape(-1, 3), axis=0)
+            ink = np.abs(inner.astype(np.int16) - bg).sum(axis=2) > 60
+            ys, xs = np.where(ink)
+            if len(xs):
+                crop = inner[max(0, ys.min() - 4) : ys.max() + 5, max(0, xs.min() - 4) : xs.max() + 5]
+        im = Image.fromarray(np.ascontiguousarray(crop))
         # fixed integer 3x nearest-neighbour: the UI shows it 1:1 on device pixels, no resampling anywhere
         im = im.resize((im.width * 3, im.height * 3), Image.NEAREST)
 

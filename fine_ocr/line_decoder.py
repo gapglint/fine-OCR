@@ -894,6 +894,7 @@ def _merge_line_results(line_results: List[DecodeResult], default_profile: str) 
 
 # Characters never learned from the document: a mis-harvested look-alike would verify itself on pass 2.
 LOOKALIKE_CHARS = "Il1|!O0"
+PIXEL_TWINS = "Il|"
 
 
 def refine_with_document_glyphs(
@@ -901,28 +902,35 @@ def refine_with_document_glyphs(
 ) -> Optional["MultiFontDecoder"]:
     """Self-calibration pass: learn this document's own glyph pixels from lines whose shape is already proven.
 
-    A line qualifies when it decoded with the primary font and failed no gate except per-glyph MAE
+    A line qualifies for a font profile when that profile decoded it and it failed no gate except per-glyph MAE
     (brightness), i.e. every glyph shape matched (NCC), nothing was left unexplained and no
     alternative was close. Learned pixels are added as extra variants next to the rendered templates;
     all verification gates on the second pass stay exactly as strict."""
-    prim = dec.primary.bank.profile_name
-    usable = [
-        (rgb, res)
-        for rgb, res in line_log
-        if res.text
-        and res.font_profile == prim
-        and all(r.startswith("worst_char_mae") for r in res.audit_reasons)
-    ]
-    # forced alignment is the slow part: brightness-failing lines first (they hold the glyphs to learn), then a cap
-    usable.sort(key=lambda p: p[1].verified)
-    pairs = [(rgb, res.text) for rgb, res in usable[:max_lines]]
-    if not pairs or not dec.primary.bank.add_document_phases(pairs, exclude=LOOKALIKE_CHARS, min_match_ncc=0.72):
+    # every font profile (Regular, Bold, ...) learns only from lines it decoded itself
+    learned_any = False
+    rebuilt: List[LineDecoder] = []
+    for d in [dec.primary] + dec.fallbacks:
+        name = d.bank.profile_name
+        mine = [(rgb, res) for rgb, res in line_log if res.text and res.font_profile == name]
+        # brightness-only failures: shapes proven, but look-alikes (I l 1 | ! O 0) are not learned from them -
+        # a mis-harvested look-alike would verify itself on the next pass
+        mae_only = [
+            (rgb, res.text, LOOKALIKE_CHARS)
+            for rgb, res in mine
+            if not res.verified and all(r.startswith("worst_char_mae") for r in res.audit_reasons)
+        ]
+        # fully verified lines (every gate incl. MAE and margin passed): 1 0 O ! may be learned there; I l | never,
+        # they are pixel-identical at small sizes and only spacing tells them apart
+        verified = [(rgb, res.text, PIXEL_TWINS) for rgb, res in mine if res.verified]
+        # forced alignment is the slow part: cap both sets
+        pairs = mae_only[:max_lines] + verified[: max_lines // 2]
+        if pairs and d.bank.add_document_phases(pairs, exclude="", min_match_ncc=0.72):
+            learned_any = True
+            d = LineDecoder(d.bank, hangul_bank=d.hangul_bank, require_calibrated=d.require_calibrated)
+        rebuilt.append(d)
+    if not learned_any:
         return None
-    p = dec.primary
-    return MultiFontDecoder(
-        LineDecoder(p.bank, hangul_bank=p.hangul_bank, require_calibrated=p.require_calibrated),
-        fallbacks=dec.fallbacks,
-    )
+    return MultiFontDecoder(rebuilt[0], fallbacks=rebuilt[1:])
 
 
 class MultiFontDecoder:

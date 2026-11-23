@@ -24,6 +24,7 @@ DEFAULT_CHARSET = (
     + "\u00b1"  # plus-minus ±
     + "\u00b0"  # degree °
     + "\u03a9"  # greek capital omega Ω
+    + "’‘“”"  # typographic quotes (Office auto-format; without them a curly apostrophe was read as ')
 )
 
 
@@ -276,14 +277,17 @@ class GlyphBank:
     def _harvest_patches(
         self, pairs: List[Tuple[np.ndarray, str]], min_match_ncc: float, exclude: str = ""
     ) -> Dict[str, List[np.ndarray]]:
+        """pairs: (strip, text) or (strip, text, per-line exclude) - a per-line value overrides `exclude`."""
         harvested: Dict[str, List[np.ndarray]] = {}
-        for strip_rgb, line_str in pairs:
+        for pair in pairs:
+            strip_rgb, line_str = pair[0], pair[1]
+            excl = pair[2] if len(pair) > 2 else exclude
             aligned = self._forced_align_line_rgb(strip_rgb, line_str)
             if aligned is None:
                 continue
             canvas_rgb, placements = aligned
             for ch, x0, w_c, ncc in placements:
-                if ncc >= min_match_ncc and ch not in exclude:
+                if ncc >= min_match_ncc and ch not in excl:
                     harvested.setdefault(ch, []).append(canvas_rgb[:, x0 : x0 + w_c, :].copy())
         return harvested
 
@@ -298,8 +302,7 @@ class GlyphBank:
 
         Unlike calibrate_*, the rendered template stays primary and source stays 'gdi', so no
         decoder bias is added and characters without samples keep competing on equal terms.
-        Look-alike characters (`exclude`) are never learned: a mis-harvested look-alike would
-        verify itself on the next pass."""
+        `exclude` (or a per-line third tuple element) lists characters not to learn from that line."""
         stats: Dict[str, int] = {}
         for ch, patches in self._harvest_patches(pairs, min_match_ncc, exclude).items():
             t = self.templates.get(ch)
