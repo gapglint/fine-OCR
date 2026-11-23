@@ -307,6 +307,8 @@ async function initInfo() {
       bSel.appendChild(opt);
     });
     if (info.default_bank) bSel.value = info.default_bank;
+    // no calibrated banks on this PC: hide the bank mode instead of offering a dead option
+    if (!(info.banks || []).length) document.getElementById('modeSelect').parentElement.hidden = true;
   } catch (e) { console.error(e); }
 }
 
@@ -467,6 +469,8 @@ function renderTable() {
   });
   html += '</tbody></table>';
   wrap.innerHTML = html;
+  const sel = wrap.querySelector('td.selected');
+  if (sel) sel.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
 function selectCell(ri, ci) {
@@ -528,7 +532,7 @@ async function applyCellEdit() {
     if (t.reasons && t.reasons[row]) t.reasons[row][col] = [];
     t.audit_count = data.audit_count;
     renderSidebar();
-    selectCell(row, col);
+    jumpNextAudit();  // reviewed: move straight to the next cell that needs review
   }
 }
 
@@ -543,10 +547,54 @@ function refreshPageImage() {
   const gridFlag = document.getElementById('showGridChk').checked ? '1' : '0';
   const hl = activeCell ? `&highlight=${activeCell.row},${activeCell.col}` : '';
   const url = `/api/jobs/${currentJobId}/page_image/${activeIdx}?grid=${gridFlag}${hl}&ts=${Date.now()}`;
-  box.innerHTML = `<img id="pageImg" src="${url}" style="width:${Math.round(zoomRatio * 100)}%;">`;
+  const prev = document.getElementById('pageImg');
+  if (prev && prev.dataset.tidx === String(activeIdx)) {
+    // same page: swap the image in place so the scroll position is kept, then center the selected cell
+    prev.onload = scrollToActiveCell;
+    prev.src = url;
+    return;
+  }
+  box.innerHTML = `<img id="pageImg" data-tidx="${activeIdx}" src="${url}" style="width:${Math.round(zoomRatio * 100)}%;">`;
+  const img = document.getElementById('pageImg');
+  img.onload = scrollToActiveCell;
+  img.onclick = pickCellFromImage;
 }
 
-function setZoom(r) { zoomRatio = r; const im = document.getElementById('pageImg'); if (im) im.style.width = `${Math.round(r * 100)}%`; }
+function _cellBox(ri, ci) {
+  const t = tablesData[activeIdx];
+  return t && t.cell_bboxes && t.cell_bboxes[ri] ? t.cell_bboxes[ri][ci] : null;
+}
+
+// original preview follows the table: center the selected cell's box
+function scrollToActiveCell() {
+  const img = document.getElementById('pageImg');
+  if (!img || !activeCell || !img.naturalWidth) return;
+  const b = _cellBox(activeCell.row, activeCell.col);
+  if (!b) return;
+  const k = img.clientWidth / img.naturalWidth;
+  const box = document.getElementById('imgScroll');
+  const cx = img.offsetLeft + (b[0] + b[2]) / 2 * k, cy = img.offsetTop + (b[1] + b[3]) / 2 * k;
+  box.scrollTo({ left: cx - box.clientWidth / 2, top: cy - box.clientHeight / 2 });
+}
+
+// table follows the original: clicking a cell on the page image selects it in the grid
+function pickCellFromImage(e) {
+  const img = e.currentTarget, t = tablesData[activeIdx];
+  if (!t || !t.cell_bboxes) return;
+  const k = img.naturalWidth / img.clientWidth;
+  const x = e.offsetX * k, y = e.offsetY * k;
+  for (let r = 0; r < t.cell_bboxes.length; r++)
+    for (let c = 0; c < t.cell_bboxes[r].length; c++) {
+      const b = t.cell_bboxes[r][c];
+      if (x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) { selectCell(r, c); return; }
+    }
+}
+
+function setZoom(r) {
+  zoomRatio = r;
+  const im = document.getElementById('pageImg');
+  if (im) { im.style.width = `${Math.round(r * 100)}%`; scrollToActiveCell(); }
+}
 
 function jumpNextAudit() {
   if (!tablesData.length) return;
@@ -567,6 +615,7 @@ function jumpNextAudit() {
       }
     }
   }
+  renderTable();  // repaint so the last fixed cell drops its orange mark
   document.getElementById('statusText').textContent = '검수할 셀이 없습니다. 모든 셀이 검증 완료 상태입니다.';
 }
 
@@ -584,8 +633,13 @@ async function saveExport(fmt, ext) {
   const url = `/api/jobs/${currentJobId}/export/${fmt}`;
   if (!window.pywebview) { window.location.href = url; return; }
   const base = (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'tables') + '_tables';
-  const saved = await window.pywebview.api.save_export(url, `${base}.${ext}`);
-  if (saved) document.getElementById('statusText').textContent = `저장됨: ${saved}`;
+  const status = document.getElementById('statusText');
+  try {
+    const saved = await window.pywebview.api.save_export(url, `${base}.${ext}`);
+    if (saved) status.textContent = `저장됨: ${saved}`;
+  } catch (e) {
+    status.textContent = `저장 실패: ${e && e.message ? e.message : e} - 다른 폴더를 골라 다시 저장하세요.`;
+  }
 }
 
 function downloadFmt(fmt) {

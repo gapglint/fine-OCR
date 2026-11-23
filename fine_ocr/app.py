@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import sys
 import threading
@@ -46,7 +47,9 @@ class _Api:
         if not dest:
             return ""
         dest = dest if isinstance(dest, str) else dest[0]
-        with urllib.request.urlopen(self._base + path) as r, open(dest, "wb") as f:
+        # bypass system/corporate proxy: it would not route 127.0.0.1
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(self._base + path) as r, open(dest, "wb") as f:
             f.write(r.read())
         return dest
 
@@ -71,6 +74,12 @@ def main() -> None:
     )
     webview.start()
     server.should_exit = True
+    # uploaded files and exports are private user data: don't leave copies in %TEMP%
+    from .web import JOBS
+
+    for job in list(JOBS.values()):
+        job.cancel_event.set()
+        shutil.rmtree(job.temp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

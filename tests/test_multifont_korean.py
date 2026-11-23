@@ -120,7 +120,7 @@ def run_benchmark() -> None:
                 ["절연 저항 시험", "V_ISO = 5.0kV (1초)", "-0.5 ~ 0.5", "합격"],
                 ["누설 전류 측정", "Pin = 0.2V, 온도 +25", "12.34 uA", "정상"],
                 ["데드타임 불일치", "tDT1_20K - tDT2_20K", "-27.2 ns", "기준 내"],
-                ["최종 트리밍 코드", "FinalTrimCode_VREF", "±2.5%", "완료"],
+                ["최종 트리밍 코드", "TrimCodeFinal_REFl1", "±2.5%", "완료"],
             ],
         ),
         (
@@ -146,8 +146,8 @@ def run_benchmark() -> None:
             [(255, 255, 255), (128, 128, 128), (255, 255, 180)],
             None,
             [
-                ["Pre_CONT1_INA", "Pin=-100uA", "-0.70", "Pass"],
-                ["Delta_LEAK3", "Pre_LEAK - Post_LEAK", "-400", "nA"],
+                ["Pre_OPEN1_INB", "Pin=-100uA", "-0.70", "Pass"],
+                ["Delta_LEAK3", "Pre_IDDQ - Post_IDDQ", "-400", "nA"],
                 ["Trim_Vref", "Target = 1.244V", "0.006", "LSB"],
             ],
         ),

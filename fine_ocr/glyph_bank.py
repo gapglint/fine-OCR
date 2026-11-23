@@ -216,7 +216,7 @@ class GlyphBank:
         with open(gt_json_path, "r", encoding="utf-8") as f:
             gt_data = json.load(f)
 
-        harvested: Dict[str, List[np.ndarray]] = {}
+        pairs: List[Tuple[np.ndarray, str]] = []
 
         with PDFImageLoader(pdf_path) as loader:
             for page_entry in gt_data["pages"]:
@@ -240,14 +240,28 @@ class GlyphBank:
                         if len(gt_lines) != len(cell.lines):
                             continue
                         for strip, line_str in zip(cell.lines, gt_lines):
-                            aligned = self._forced_align_line_rgb(strip.ink_rgb, line_str)
-                            if aligned is None:
-                                continue
-                            canvas_rgb, placements = aligned
-                            for ch, x0, w_c, ncc in placements:
-                                if ncc >= min_match_ncc:
-                                    patch = canvas_rgb[:, x0 : x0 + w_c, :].copy()
-                                    harvested.setdefault(ch, []).append(patch)
+                            pairs.append((strip.ink_rgb, line_str))
+
+        return self.calibrate_from_pairs(pairs, min_match_ncc=min_match_ncc)
+
+    def calibrate_from_pairs(
+        self,
+        pairs: List[Tuple[np.ndarray, str]],
+        min_match_ncc: float = 0.72,
+    ) -> Dict[str, int]:
+        """Harvest multi-phase real-pixel RGB templates from (line ink_rgb strip, known text) pairs.
+
+        Text may come from ground truth or from lines that already passed the pixel verification gates."""
+        harvested: Dict[str, List[np.ndarray]] = {}
+        for strip_rgb, line_str in pairs:
+            aligned = self._forced_align_line_rgb(strip_rgb, line_str)
+            if aligned is None:
+                continue
+            canvas_rgb, placements = aligned
+            for ch, x0, w_c, ncc in placements:
+                if ncc >= min_match_ncc:
+                    patch = canvas_rgb[:, x0 : x0 + w_c, :].copy()
+                    harvested.setdefault(ch, []).append(patch)
 
         stats: Dict[str, int] = {}
         for ch, patches in harvested.items():

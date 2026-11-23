@@ -95,6 +95,7 @@ class WebTableData:
             "audit_count": self.audit_count(),
             "elapsed_ms": round(self.elapsed_ms, 1),
             "has_image": self.page_rgb is not None,
+            "cell_bboxes": self.cell_bboxes,
             "rows": self.rows,
             "verified": self.verified,
             "worst_char_ncc": [[round(x, 4) for x in r] for r in self.worst_char_ncc],
