@@ -196,6 +196,7 @@
   </div>
   <div class="exports">
     <button id="btnXlsx" class="primary" disabled onclick="downloadFmt('xlsx')">Excel (.xlsx)</button>
+    <button id="btnDocx" disabled onclick="downloadFmt('docx')">Word (.docx)</button>
     <button id="btnCsv" disabled onclick="downloadFmt('csv')">CSV</button>
     <button id="btnMd" disabled onclick="downloadFmt('md')">Markdown</button>
     <button id="btnJson" disabled onclick="downloadFmt('json')">JSON</button>
@@ -392,7 +393,7 @@ async function cancelExtract() {
 }
 
 function setExportButtons(enabled) {
-  ['btnXlsx','btnCsv','btnMd','btnJson','btnAuditHtml','btnNextAudit','btnCopyTsv'].forEach(id => {
+  ['btnXlsx','btnDocx','btnCsv','btnMd','btnJson','btnAuditHtml','btnNextAudit','btnCopyTsv'].forEach(id => {
     document.getElementById(id).disabled = !enabled;
   });
 }

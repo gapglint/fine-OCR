@@ -22,3 +22,17 @@ assert [table.cell(1, c).value for c in (1, 2, 3)] == ["A", "B", "C"]
 assert table.cell(2, 3).value == UNREAD and table.cell(2, 3).fill.start_color.rgb.endswith("FFF2CC")
 assert UNREAD in open(paths["md"], encoding="utf-8").read()
 print("PASS")
+
+# Word: merged header cells rebuilt with gridSpan / vMerge, review cells shaded, [?] kept
+import zipfile  # noqa: E402
+
+layout = {"rows": 3, "cols": 2, "cells": [
+    {"r": 0, "c": 0, "rs": 1, "cs": 2, "text": "Group", "verified": True, "header": True},
+    {"r": 1, "c": 0, "rs": 2, "cs": 1, "text": "Name", "verified": True, "header": False},
+    {"r": 1, "c": 1, "rs": 1, "cs": 1, "text": "", "verified": False, "header": False},
+    {"r": 2, "c": 1, "rs": 1, "cs": 1, "text": "2.5", "verified": True, "header": False}]}
+paths = export_results([dict(tables[0], layout=layout)], tempfile.mkdtemp())
+xml = zipfile.ZipFile(paths["docx"]).read("word/document.xml").decode("utf-8")
+assert '<w:gridSpan w:val="2"/>' in xml and '<w:vMerge w:val="restart"/>' in xml and "<w:vMerge/>" in xml, xml
+assert UNREAD in xml and 'w:fill="FFF2CC"' in xml and xml.count("<w:tr>") == 3
+print("PASS docx")

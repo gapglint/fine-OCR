@@ -64,6 +64,79 @@ def _write_table_sheet(ws, p, hdr_fill, hdr_font, body_font, warn_fill) -> None:
         ws.column_dimensions[openpyxl.utils.get_column_letter(c)].width = w
 
 
+def _docx_table(p: Dict[str, Any]) -> str:
+    """One table as WordprocessingML: merged cells via gridSpan / vMerge, header shading, review cells yellow."""
+    from xml.sax.saxutils import escape
+
+    cells = _layout_cells(p)
+    nrows = max(c["r"] + c["rs"] for c in cells) if cells else 0
+    ncols = max(c["c"] + c["cs"] for c in cells) if cells else 0
+    cover = {}  # (r, c) -> region whose left column is c
+    for cell in cells:
+        for r in range(cell["r"], cell["r"] + cell["rs"]):
+            cover[(r, cell["c"])] = cell
+    # column widths in the original's proportions, scaled to the landscape page (15000 twips usable)
+    px = (p.get("layout") or {}).get("col_px") or [1] * ncols
+    tw = [max(300, int(15000 * w / max(1, sum(px)))) for w in px]
+    out = ['<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="fixed"/><w:tblBorders>'
+           + "".join(f'<w:{s} w:val="single" w:sz="4" w:color="000000"/>' for s in ("top", "left", "bottom", "right", "insideH", "insideV"))
+           + "</w:tblBorders></w:tblPr><w:tblGrid>" + "".join(f'<w:gridCol w:w="{w}"/>' for w in tw) + "</w:tblGrid>"]
+    for r in range(nrows):
+        out.append("<w:tr>")
+        c = 0
+        while c < ncols:
+            cell = cover.get((r, c))
+            if cell is None:  # hole in the layout: keep the grid rectangular
+                out.append("<w:tc><w:p/></w:tc>")
+                c += 1
+                continue
+            props = [f'<w:tcW w:w="{sum(tw[c:c + cell["cs"]])}" w:type="dxa"/>']
+            if cell["cs"] > 1:
+                props.append(f'<w:gridSpan w:val="{cell["cs"]}"/>')
+            if cell["rs"] > 1:
+                props.append('<w:vMerge w:val="restart"/>' if r == cell["r"] else "<w:vMerge/>")
+            fill = "FFF2CC" if not cell["verified"] else ("E5E5E5" if cell["header"] else None)
+            if fill:
+                props.append(f'<w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>')
+            text = "" if r != cell["r"] else (cell["text"] or ("" if cell["verified"] else UNREAD))
+            bold = "<w:rPr><w:b/></w:rPr>" if cell["header"] else ""
+            runs = "<w:r>" + bold + "<w:br/>".join(f'<w:t xml:space="preserve">{escape(s)}</w:t>' for s in text.split("\n")) + "</w:r>"
+            jc = '<w:pPr><w:jc w:val="center"/></w:pPr>' if cell["header"] else ""
+            out.append(f"<w:tc><w:tcPr>{''.join(props)}</w:tcPr><w:p>{jc}{runs if text else ''}</w:p></w:tc>")
+            c += cell["cs"]
+        out.append("</w:tr>")
+    out.append("</w:tbl>")
+    return "".join(out)
+
+
+def _write_docx(path: str, page_results: List[Dict[str, Any]]) -> None:
+    """Minimal .docx (no python-docx/lxml dependency): a heading and the rebuilt table per extracted table."""
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    body = []
+    for p in page_results:
+        title = f"Page {p['page']} · Table {p.get('table_idx', 0) + 1}"
+        body.append(f'<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="26"/></w:rPr>'
+                    f"<w:t>{escape(title)}</w:t></w:r></w:p>")
+        body.append(_docx_table(p))
+        body.append("<w:p/>")
+    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    document = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {ns}><w:body>{"".join(body)}'
+                '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>'
+                '<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr></w:body></w:document>')
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                   '<Default Extension="xml" ContentType="application/xml"/>'
+                   '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+        z.writestr("_rels/.rels",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/document.xml", document)
+
+
 def export_results(
     page_results: List[Dict[str, Any]],
     out_dir: str,
@@ -155,6 +228,11 @@ def export_results(
                            hdr_fill, hdr_font, body_font, warn_fill)
     wb.active = 0
     wb.save(xlsx_path)
+
+    # Word: the same rebuilt tables
+    docx_path = os.path.join(out_dir, f"{prefix}.docx")
+    _write_docx(docx_path, page_results)
+    paths["docx"] = docx_path
     paths["xlsx"] = xlsx_path
 
     # 4. Markdown (each table uses its own exact detected column headers!)

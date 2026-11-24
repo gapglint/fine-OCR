@@ -271,7 +271,8 @@ def _apply_layout(tbl: WebTableData) -> None:
                         tbl.reasons[di][c] = list(merged.audit_reasons) if first else []
         cells.append({"r": g.r0, "c": g.c0, "rs": g.r1 - g.r0, "cs": g.c1 - g.c0,
                       "text": text, "verified": bool(ok), "header": g.is_header})
-    tbl.layout = {"rows": len(ys) - 1, "cols": len(xs) - 1, "cells": cells}
+    tbl.layout = {"rows": len(ys) - 1, "cols": len(xs) - 1, "cells": cells,
+                  "col_px": [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]}
     heads = [x for x in cells if x["header"]]
     if heads:  # column name = header texts over that column, top to bottom
         names = []
@@ -842,6 +843,7 @@ async def api_export(request: Request) -> Response:
 
     media_map = {
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "csv": "text/csv; charset=utf-8",
         "md": "text/markdown; charset=utf-8",
         "json": "application/json; charset=utf-8",
