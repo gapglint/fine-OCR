@@ -145,9 +145,10 @@ class LineDecoder:
             self._char_variants[ch] = vlist_ch
 
         for w, vlist in by_w.items():
-            # Flatten (canvas_h, w, 3) -> vector of length D = canvas_h * w * 3
-            mat = np.stack([v.ink_rgb.ravel() for v in vlist], axis=0).astype(np.float32)
-            norms_sq = (mat * mat).sum(axis=1)
+            # Flatten column-first (w, canvas_h, 3): one unfolded copy of a canvas then serves every width
+            mat = np.stack([v.ink_rgb.transpose(1, 0, 2).ravel() for v in vlist], axis=0).astype(np.float32)
+            norms_sq = np.stack([v.ink_rgb.ravel() for v in vlist], axis=0).astype(np.float32)
+            norms_sq = (norms_sq * norms_sq).sum(axis=1)
             # RGB SSE is 3x grayscale SSE; bias=2.6 prevents splitting 'm'->'rn'/'nn' or inserting spurious 'I' before 'h'
             bias = np.array(
                 [
@@ -172,21 +173,30 @@ class LineDecoder:
         cum_e = np.cumsum(col_e)
 
         results: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+        used = [w for w in self._width_groups if w <= W]
+        if not used:
+            return results
+        # columns as rows (W, H*3), zero-padded at the right; row x of U = columns x .. x+wmax-1 flattened, so the
+        # window of any width w at x is the first w*H*3 values of row x (a slice BLAS reads without another copy)
+        H = canvas_rgb.shape[0]
+        wmax = max(used)
+        cols = np.zeros((W + wmax - 1, H * 3), dtype=np.float32)
+        cols[:W] = canvas_rgb.transpose(1, 0, 2).reshape(W, H * 3)
+        st = cols.strides[0]
+        U = np.array(np.lib.stride_tricks.as_strided(cols, (W, wmax * H * 3), (st, cols.strides[1]), writeable=False))
         for w, (vlist, mat, norms_sq, bias) in self._width_groups.items():
             if w > W:
                 continue
             n_pos = W - w + 1
-            # sliding_window_view on axis=1 -> (H, n_pos, 3, w) -> transpose to (n_pos, H, w, 3)
-            windows = np.lib.stride_tricks.sliding_window_view(canvas_rgb, w, axis=1)
-            X = np.ascontiguousarray(
-                windows.transpose(1, 0, 3, 2).reshape(n_pos, -1), dtype=np.float32
-            )
+            X = U[:n_pos, : w * H * 3]
             x_sq = (cum_e[w:] - cum_e[:-w]).astype(np.float32)
             dots = X @ mat.T  # fast BLAS SGEMM!
-            sse = x_sq[:, None] + norms_sq[None, :] - 2.0 * dots + bias[None, :]
-            best_k = np.argmin(sse, axis=1)
-            best_c = sse[np.arange(n_pos), best_k]
-            results[w] = (best_c, best_k)
+            # sse = x_sq + norms_sq - 2*dots + bias, in place (same float32 operations in the same order)
+            sse = x_sq[:, None] + norms_sq[None, :]
+            dots *= -2.0
+            sse += dots
+            sse += bias[None, :]
+            results[w] = (sse.min(axis=1), np.argmin(sse, axis=1))
         return results
 
     def _find_hangul_candidate_positions(self, canvas_rgb: np.ndarray) -> List[int]:
@@ -232,17 +242,16 @@ class LineDecoder:
             h_pos = self._find_hangul_candidate_positions(canvas_rgb)
             hangul_matches = self.hangul_bank.match_positions(canvas_rgb, h_pos)
 
+        # The DP runs on plain Python lists: numpy scalar indexing made this loop the slowest part of a job.
+        # Same transitions, order and strict-< tie rule as before, so the result is bit-identical.
         INF = 1e18
-        dp = np.full(W + 1, INF, dtype=np.float64)
-        prev_x = np.full(W + 1, -1, dtype=np.int32)
-        # chosen_type: 0=bg, 1=latin, 2=hangul
-        chosen_type = np.zeros(W + 1, dtype=np.int8)
-        chosen_w = np.zeros(W + 1, dtype=np.int32)
-        chosen_k = np.full(W + 1, -1, dtype=np.int32)
-
+        dp = [INF] * (W + 1)
+        choice: List[Optional[Tuple[int, int, int, int]]] = [None] * (W + 1)  # (prev_x, type 0/1/2, w, k)
         dp[0] = 0.0
         widths = sorted(best_by_w.keys())
-        w_arrays = [(w, best_by_w[w][0], best_by_w[w][1]) for w in widths]
+        w_lists = [(w, best_by_w[w][0].tolist(), best_by_w[w][1].tolist()) for w in widths]
+        energy = col_energy.tolist()
+        dark = (col_max > 0.35).tolist()
 
         for x in range(W):
             base = dp[x]
@@ -250,51 +259,32 @@ class LineDecoder:
                 continue
 
             # Transition 1: skip 1 background column (0 on white; strong penalty on real dark ink)
-            ink_pen = 2.0 if col_max[x] > 0.35 else 0.0
-            bg_c = base + col_energy[x] * 1.70 + ink_pen
+            bg_c = base + energy[x] * 1.70 + (2.0 if dark[x] else 0.0)
             if bg_c < dp[x + 1]:
                 dp[x + 1] = bg_c
-                prev_x[x + 1] = x
-                chosen_type[x + 1] = 0
-                chosen_w[x + 1] = 0
-                chosen_k[x + 1] = -1
+                choice[x + 1] = (x, 0, 0, -1)
 
             # Transition 2: Latin / digit / symbol glyph
-            for w, cost_arr, idx_arr in w_arrays:
-                if x + w > W:
-                    continue
-                c = base + float(cost_arr[x])
-                k = int(idx_arr[x])
-
+            for w, cost_l, idx_l in w_lists:
                 xe = x + w
+                if xe > W:
+                    break  # widths are sorted
+                c = base + cost_l[x]
                 if c < dp[xe]:
                     dp[xe] = c
-                    prev_x[xe] = x
-                    chosen_type[xe] = 1
-                    chosen_w[xe] = w
-                    chosen_k[xe] = k
-
+                    choice[xe] = (x, 1, w, idx_l[x])
                 # 1px kerning / ClearType fringe overlap (e.g. '_t', '_V', 'rt', 'fi', 'ff', 'AA')
-                if w >= 4 and x + w - 1 > x:
-                    xe1 = x + w - 1
+                if w >= 4:
                     c1 = c + 0.65
-                    if c1 < dp[xe1]:
-                        dp[xe1] = c1
-                        prev_x[xe1] = x
-                        chosen_type[xe1] = 1
-                        chosen_w[xe1] = w
-                        chosen_k[xe1] = k
-
-                # 2px overhang kerning for wide diagonal/underscore glyphs (e.g. '_V', '_t', 'VA')
-                if w >= 10 and x + w - 2 > x:
-                    xe2 = x + w - 2
-                    c2 = c + 1.35
-                    if c2 < dp[xe2]:
-                        dp[xe2] = c2
-                        prev_x[xe2] = x
-                        chosen_type[xe2] = 1
-                        chosen_w[xe2] = w
-                        chosen_k[xe2] = k
+                    if c1 < dp[xe - 1]:
+                        dp[xe - 1] = c1
+                        choice[xe - 1] = (x, 1, w, idx_l[x])
+                    # 2px overhang kerning for wide diagonal/underscore glyphs (e.g. '_V', '_t', 'VA')
+                    if w >= 10:
+                        c2 = c + 1.35
+                        if c2 < dp[xe - 2]:
+                            dp[xe - 2] = c2
+                            choice[xe - 2] = (x, 1, w, idx_l[x])
 
             # Transition 3: Hangul syllable block (if candidate at x)
             if x in hangul_matches:
@@ -304,19 +294,13 @@ class LineDecoder:
                 c_h = base + h_sse + 2.00
                 if c_h < dp[xe]:
                     dp[xe] = c_h
-                    prev_x[xe] = x
-                    chosen_type[xe] = 2
-                    chosen_w[xe] = h_bw
-                    chosen_k[xe] = x  # store x to look up in hangul_matches
+                    choice[xe] = (x, 2, h_bw, x)  # k = x to look up in hangul_matches
 
         # Backtrack
         placements: List[GlyphPlacement] = []
         cur = W
         while cur > 0:
-            px = int(prev_x[cur])
-            ctype = int(chosen_type[cur])
-            w = int(chosen_w[cur])
-            k = int(chosen_k[cur])
+            px, ctype, w, k = choice[cur] if choice[cur] is not None else (-1, 0, 0, -1)
             if ctype == 1 and w > 0 and k >= 0:
                 vt = self._width_groups[w][0][k]
                 placements.append(
