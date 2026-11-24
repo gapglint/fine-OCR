@@ -480,6 +480,11 @@ def detect_tables(rgb: np.ndarray) -> List[TableGrid]:
         all_h = _cluster_indices(h_idx, max_gap=2)
 
     if len(all_h) < 2:
+        # Tables narrower than half the image (a small table in a window screenshot) have no
+        # "full-width" rule: find rules by their longest continuous dark run instead.
+        small = _detect_small_tables(rgb, gray)
+        if small:
+            return small
         raise ValueError(f"Could not detect table horizontal gridlines (found {len(all_h)}).")
 
     # Partition all_h into separate vertical table groups when a gap between consecutive h_lines
@@ -520,6 +525,50 @@ def detect_tables(rgb: np.ndarray) -> List[TableGrid]:
         if excel_tbl is not None:
             return [excel_tbl]
         raise ValueError("Could not detect any valid table grid on page.")
+    return tables
+
+
+def _detect_small_tables(rgb: np.ndarray, gray: np.ndarray) -> List[TableGrid]:
+    """Bordered tables of any width: a rule is a row whose longest continuous dark run is long
+    (text never makes one); stacked rules sharing the same left/right ends form one table."""
+    H, W = gray.shape
+    dark = gray < 110
+    min_len = max(60, int(0.15 * W))
+    segs = []  # (y, x0, x1) longest dark run per qualifying row
+    for y in np.where(dark.sum(axis=1) >= min_len)[0]:
+        d = np.diff(np.concatenate([[0], dark[y].astype(np.int8), [0]]))
+        starts, ends = np.where(d == 1)[0], np.where(d == -1)[0]
+        k = int(np.argmax(ends - starts))
+        if ends[k] - starts[k] >= min_len:
+            segs.append((int(y), int(starts[k]), int(ends[k]) - 1))
+    # merge adjacent rows of one thick rule
+    rules: List[Tuple[int, int, int]] = []
+    for y, x0, x1 in segs:
+        if rules and y - rules[-1][0] <= 2 and abs(x0 - rules[-1][1]) <= 3 and abs(x1 - rules[-1][2]) <= 3:
+            continue
+        rules.append((y, x0, x1))
+    # group rules with the same horizontal extent whose left border joins them vertically
+    groups: List[List[Tuple[int, int, int]]] = []
+    for r in rules:
+        g = groups[-1] if groups else None
+        if g and abs(r[1] - g[-1][1]) <= 4 and abs(r[2] - g[-1][2]) <= 4 and dark[g[-1][0] : r[0] + 1, max(0, r[1] - 1) : r[1] + 2].any(axis=1).all():
+            g.append(r)
+        else:
+            groups.append([r])
+    tables: List[TableGrid] = []
+    for g in groups:
+        if len(g) < 2:
+            continue
+        y0, y1 = g[0][0], g[-1][0]
+        x0, x1 = min(r[1] for r in g), max(r[2] for r in g)
+        sub = dark[y0 : y1 + 1, x0 : x1 + 1]
+        v_lines = [x0 + v for v in _cluster_indices(np.where(sub.mean(axis=0) > 0.9)[0], max_gap=2)]
+        if len(v_lines) < 2:
+            continue
+        try:
+            tables.append(_build_table_grid(rgb, [r[0] for r in g], v_lines, check_clipped=False))
+        except ValueError:
+            continue
     return tables
 
 
