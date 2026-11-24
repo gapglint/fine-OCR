@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
+import os
+import pickle
+import shutil
+import tempfile
+import weakref
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -1030,15 +1038,34 @@ class MultiFontDecoder:
         only_cells: Optional[set] = None,
     ) -> Tuple[List[List[str]], List[List[DecodeResult]]]:
         """only_cells: decode just these (row, col) cells; others come back as ("", None)."""
-        # rows are independent (the baseline hint is per row); a thread pool was tried and gave nothing (GIL)
-        out = [
-            self._decode_row(ri, row, keep_audit_canvases, line_log is not None, only_cells)
-            for ri, row in enumerate(grid.rows)
-        ]
+        # rows are independent (the baseline hint is per row), so they are spread over worker processes
+        # (threads gave nothing: the GIL). Decoding never changes a decoder, so a worker's copy reads the same.
+        rows = list(enumerate(grid.rows))
+        if only_cells is not None:
+            rows = [(ri, r) for ri, r in rows if any((ri, ci) in only_cells for ci in range(len(r)))]
+        pool = _row_pool() if len(rows) >= POOL_MIN_ROWS else None
+        if pool is None:
+            done = {ri: self._decode_row(ri, row, keep_audit_canvases, line_log is not None, only_cells) for ri, row in rows}
+        else:
+            path = _decoder_file(self)
+            n = max(1, -(-len(rows) // (3 * _POOL_WORKERS)))  # ~3 chunks per worker evens out slow rows
+            try:
+                futs = [pool.submit(_decode_rows_worker, path, rows[i : i + n], keep_audit_canvases,
+                                    line_log is not None, only_cells) for i in range(0, len(rows), n)]
+                done = dict(item for f in futs for item in f.result())
+            except BrokenProcessPool:  # workers could not start (e.g. a script without a __main__ guard)
+                _disable_pool()
+                done = {ri: self._decode_row(ri, row, keep_audit_canvases, line_log is not None, only_cells)
+                        for ri, row in rows}
+        out = [done.get(ri) or self._skipped_row(row) for ri, row in enumerate(grid.rows)]
         if line_log is not None:
             for _, _, log in out:
                 line_log.extend(log)
         return [t for t, _, _ in out], [d for _, d, _ in out]
+
+    @staticmethod
+    def _skipped_row(row):
+        return [""] * len(row), [None] * len(row), []
 
     def _decode_row(self, ri: int, row, keep_audit_canvases: bool, want_log: bool, only_cells: Optional[set]):
         line_log: Optional[list] = [] if want_log else None
@@ -1085,3 +1112,54 @@ class MultiFontDecoder:
             row_t.append(merged.text)
             row_d.append(merged)
         return row_t, row_d, line_log or []
+
+
+# ---- worker processes for MultiFontDecoder.decode_table ----
+POOL_MIN_ROWS = 6  # smaller tables: starting the work elsewhere costs more than it saves
+_POOL_WORKERS = max(1, min(6, (os.cpu_count() or 2) // 2))  # physical cores; each worker holds ~100 MB
+_pool: Optional[ProcessPoolExecutor] = None
+_pool_dir: Optional[str] = None
+_worker_decoders: Dict[str, "MultiFontDecoder"] = {}
+
+
+def _row_pool() -> Optional[ProcessPoolExecutor]:
+    global _pool
+    if _pool is None and _POOL_WORKERS > 1 and os.environ.get("FINE_OCR_WORKERS") != "1":
+        _pool = ProcessPoolExecutor(_POOL_WORKERS)
+        atexit.register(_pool.shutdown, cancel_futures=True)
+    return _pool
+
+
+def _disable_pool() -> None:
+    global _POOL_WORKERS, _pool
+    _POOL_WORKERS = 1
+    if _pool is not None:
+        _pool.shutdown(wait=False, cancel_futures=True)
+        _pool = None
+
+
+def _decoder_file(dec: "MultiFontDecoder") -> str:
+    """The decoder pickled once to a private temp file (it can hold glyphs learned from the document): workers
+    load it once each instead of receiving 4 MB per task. Removed with the decoder, and at exit."""
+    global _pool_dir
+    path = getattr(dec, "_pool_path", None)
+    if path is None:
+        if _pool_dir is None:
+            _pool_dir = tempfile.mkdtemp(prefix="fine_ocr_dec_")
+            atexit.register(shutil.rmtree, _pool_dir, True)
+        path = os.path.join(_pool_dir, f"{id(dec)}_{len(os.listdir(_pool_dir))}.pkl")
+        with open(path, "wb") as f:
+            pickle.dump(dec, f, protocol=pickle.HIGHEST_PROTOCOL)
+        dec._pool_path = path
+        weakref.finalize(dec, lambda p=path: os.path.exists(p) and os.remove(p))
+    return path
+
+
+def _decode_rows_worker(path: str, rows, keep: bool, want_log: bool, only_cells: Optional[set]):
+    dec = _worker_decoders.get(path)
+    if dec is None:
+        if len(_worker_decoders) >= 4:
+            _worker_decoders.pop(next(iter(_worker_decoders)))
+        with open(path, "rb") as f:
+            dec = _worker_decoders[path] = pickle.load(f)
+    return [(ri, dec._decode_row(ri, row, keep, want_log, only_cells)) for ri, row in rows]
