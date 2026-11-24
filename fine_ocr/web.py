@@ -85,6 +85,10 @@ class WebTableData:
     def nonempty_count(self) -> int:
         return sum(1 for r in self.rows for t in r if t)
 
+    def cell_count(self) -> int:
+        # cells that carry content: text, or ink that went to review unread
+        return sum(1 for r, vr in zip(self.rows, self.verified) for t, ok in zip(r, vr) if t or not ok)
+
     def to_summary_dict(self, global_idx: int) -> Dict[str, Any]:
         return {
             "idx": global_idx,
@@ -456,7 +460,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
         if line_log:
             _recheck_with_document_glyphs(job, line_log)
 
-        total_ne = sum(t.nonempty_count() for t in job.tables)
+        total_ne = sum(t.cell_count() for t in job.tables)
         total_aud = sum(t.audit_count() for t in job.tables)
         ver_pct = 100.0 * (total_ne - total_aud) / max(1, total_ne)
         job.status = "done"

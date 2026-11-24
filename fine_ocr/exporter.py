@@ -25,6 +25,16 @@ def _columns_for_page(page_entry: Dict[str, Any]) -> List[str]:
     return _columns_for_width(page_entry["num_cols"])
 
 
+UNREAD = "[?]"  # a cell with ink that could not be read: never exported as an innocent-looking blank
+
+
+def _shown_rows(p: Dict[str, Any]) -> List[List[str]]:
+    return [
+        [t if (t or ok) else UNREAD for t, ok in zip(row, vrow)] + list(row[len(vrow):])
+        for row, vrow in zip(p["rows"], p["verified"])
+    ]
+
+
 def export_results(
     page_results: List[Dict[str, Any]],
     out_dir: str,
@@ -54,7 +64,7 @@ def export_results(
         for p in page_results:
             pnum = p["page"]
             tidx = p.get("table_idx", 0) + 1
-            for row, vrow, nrow in zip(p["rows"], p["verified"], p["worst_char_ncc"]):
+            for row, vrow, nrow in zip(_shown_rows(p), p["verified"], p["worst_char_ncc"]):
                 padded = list(row) + [""] * (max_cols - len(row))
                 all_ok = all(vrow) if vrow else True
                 min_ncc = min(nrow) if nrow else 1.0
@@ -88,7 +98,7 @@ def export_results(
     for p in page_results:
         pnum = p["page"]
         tidx = p.get("table_idx", 0) + 1
-        for row, vrow, nrow in zip(p["rows"], p["verified"], p["worst_char_ncc"]):
+        for row, vrow, nrow in zip(_shown_rows(p), p["verified"], p["worst_char_ncc"]):
             padded = list(row) + [""] * (max_cols - len(row))
             all_ok = all(vrow) if vrow else True
             min_ncc = min(nrow) if nrow else 1.0
@@ -99,7 +109,7 @@ def export_results(
                 cell.font = body_font
                 cell.alignment = align_wrap
                 if 3 <= c_idx <= 2 + len(vrow):
-                    if not vrow[c_idx - 3] and padded[c_idx - 3] != "":
+                    if not vrow[c_idx - 3]:
                         cell.fill = warn_fill
                 elif c_idx == 3 + max_cols:
                     cell.fill = ok_fill if all_ok else warn_fill
@@ -124,7 +134,7 @@ def export_results(
         )
         lines.append("| " + " | ".join(c_names) + " |")
         lines.append("| " + " | ".join(["---"] * len(c_names)) + " |")
-        for row in p["rows"]:
+        for row in _shown_rows(p):
             escaped = [cell.replace("|", "\\|").replace("\n", "<br>") for cell in row]
             lines.append("| " + " | ".join(escaped) + " |")
         lines.append("")

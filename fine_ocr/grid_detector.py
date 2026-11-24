@@ -566,9 +566,12 @@ def _detect_small_tables(rgb: np.ndarray, gray: np.ndarray) -> List[TableGrid]:
         if len(v_lines) < 2:
             continue
         try:
-            tables.append(_build_table_grid(rgb, [r[0] for r in g], v_lines, check_clipped=False))
+            t = _build_table_grid(rgb, [r[0] for r in g], v_lines, check_clipped=False)
         except ValueError:
             continue
+        # a lone box (1x1) or empty frame is a figure border, not a table (seen on a scanned report)
+        if t.num_data_rows >= 1 and t.num_data_rows * t.num_cols >= 2:
+            tables.append(t)
     return tables
 
 
