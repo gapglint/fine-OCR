@@ -21,6 +21,13 @@ table = wb["P1_T1"]  # header row, then data: A, B, C
 assert [table.cell(1, c).value for c in (1, 2, 3)] == ["A", "B", "C"]
 assert table.cell(2, 3).value == UNREAD and table.cell(2, 3).fill.start_color.rgb.endswith("FFF2CC")
 assert UNREAD in open(paths["md"], encoding="utf-8").read()
+
+# csv: number-looking text exactly as read (text search); csv_excel: ="1.10" so Excel keeps 1.10, 007 as text
+nums = [dict(tables[0], rows=[["1.10", "007", "a,b"]], verified=[[True] * 3], worst_char_ncc=[[1.0] * 3])]
+paths = export_results(nums, tempfile.mkdtemp())
+assert "1,1,1.10,007,\"a,b\"," in open(paths["csv"], encoding="utf-8-sig").read()
+row = list(csv.reader(open(paths["csv_excel"], encoding="utf-8-sig")))[1]
+assert row[2:5] == ['="1.10"', '="007"', "a,b"], row
 print("PASS")
 
 # Word: merged header cells rebuilt with gridSpan / vMerge, review cells shaded, [?] kept

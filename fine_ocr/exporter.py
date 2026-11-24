@@ -193,6 +193,15 @@ def _write_docx(path: str, page_results: List[Dict[str, Any]], page_blocks: Dict
             z.writestr(f"word/media/image{n}.png", png)
 
 
+def _excel_text(value: str) -> str:
+    """Excel opens a CSV cell like 1.10, 007 or 1-2 as a number or date (1.1, 7, a date); ="1.10" keeps it text.
+    Excel caps such a literal at 255 characters, and a line break cannot go in one: those cells stay plain."""
+    s = str(value)
+    if any(ch.isdigit() for ch in s) and len(s) <= 255 and "\n" not in s:
+        return '="' + s.replace('"', '""') + '"'
+    return s
+
+
 def export_results(
     page_results: List[Dict[str, Any]],
     out_dir: str,
@@ -218,20 +227,23 @@ def export_results(
         if page_results and len(_columns_for_page(page_results[0])) == max_cols
         else _columns_for_width(max_cols)
     )
-    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["Page", "Table"] + col_names + ["Verified", "WorstCharNCC", "DetectedFont"])
-        for p in page_results:
-            pnum = p["page"]
-            tidx = p.get("table_idx", 0) + 1
-            for row, vrow, nrow in zip(_shown_rows(p), p["verified"], p["worst_char_ncc"]):
-                padded = list(row) + [""] * (max_cols - len(row))
-                all_ok = all(vrow) if vrow else True
-                min_ncc = min(nrow) if nrow else 1.0
-                writer.writerow(
-                    [pnum, tidx] + padded + ["VERIFIED_EXACT" if all_ok else "AUDIT", f"{min_ncc:.4f}", p.get("detected_font", "")]
-                )
-    paths["csv"] = csv_path
+    # csv: values exactly as read (for text search); csv_excel: number-looking cells as ="1.10" so Excel shows them as text
+    for key, path, cell in (("csv", csv_path, str), ("csv_excel", os.path.join(out_dir, f"{prefix}_excel.csv"), _excel_text)):
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Page", "Table"] + [cell(c) for c in col_names] + ["Verified", "WorstCharNCC", "DetectedFont"])
+            for p in page_results:
+                pnum = p["page"]
+                tidx = p.get("table_idx", 0) + 1
+                for row, vrow, nrow in zip(_shown_rows(p), p["verified"], p["worst_char_ncc"]):
+                    padded = list(row) + [""] * (max_cols - len(row))
+                    all_ok = all(vrow) if vrow else True
+                    min_ncc = min(nrow) if nrow else 1.0
+                    writer.writerow(
+                        [pnum, tidx] + [cell(c) for c in padded]
+                        + ["VERIFIED_EXACT" if all_ok else "AUDIT", f"{min_ncc:.4f}", p.get("detected_font", "")]
+                    )
+        paths[key] = path
 
     # 3. Excel (.xlsx) with separate sheets if heterogeneous schemas exist, plus unified main sheet
     xlsx_path = os.path.join(out_dir, f"{prefix}.xlsx")

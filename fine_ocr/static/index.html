@@ -197,7 +197,8 @@
   <div class="exports">
     <button id="btnXlsx" class="primary" disabled onclick="downloadFmt('xlsx')">Excel (.xlsx)</button>
     <button id="btnDocx" disabled onclick="downloadFmt('docx')">Word (.docx)</button>
-    <button id="btnCsv" disabled onclick="downloadFmt('csv')">CSV</button>
+    <button id="btnCsv" disabled onclick="downloadFmt('csv')" title="읽은 그대로의 텍스트 (메모장·find 검색용). Excel로 열면 1.10이 1.1로 보일 수 있음">CSV (원본 그대로)</button>
+    <button id="btnCsvExcel" disabled onclick="saveExport('csv_excel', 'csv', '_excel')" title="Excel로 열어도 1.10·007 같은 값이 그대로 보이도록 숫자가 든 셀을 =&quot;1.10&quot; 형태로 저장">CSV (숫자도 문자로)</button>
     <button id="btnMd" disabled onclick="downloadFmt('md')">Markdown</button>
     <button id="btnJson" disabled onclick="downloadFmt('json')">JSON</button>
     <button id="btnAuditHtml" disabled onclick="openAuditHtml()">검수 리포트</button>
@@ -393,7 +394,7 @@ async function cancelExtract() {
 }
 
 function setExportButtons(enabled) {
-  ['btnXlsx','btnDocx','btnCsv','btnMd','btnJson','btnAuditHtml','btnNextAudit','btnCopyTsv'].forEach(id => {
+  ['btnXlsx','btnDocx','btnCsv','btnCsvExcel','btnMd','btnJson','btnAuditHtml','btnNextAudit','btnCopyTsv'].forEach(id => {
     document.getElementById(id).disabled = !enabled;
   });
 }
@@ -678,18 +679,27 @@ function copyTableTsv() {
   const t = tablesData[activeIdx];
   const lines = [t.columns.join('\t')];
   t.rows.forEach(r => lines.push(r.map(c => c.includes('\n') ? `"${c}"` : c).join('\t')));
-  navigator.clipboard.writeText(lines.join('\n')).then(() => {
+  // Excel reads pasted plain text 1.10 / 007 as numbers; an HTML copy with the text format (@) keeps them as read
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br style="mso-data-placement:same-cell">');
+  const td = c => `<td style="mso-number-format:'\\@'">${esc(c)}</td>`;
+  const html = `<table>${[t.columns, ...t.rows].map(r => `<tr>${r.map(td).join('')}</tr>`).join('')}</table>`;
+  const plain = lines.join('\n');
+  const copy = window.ClipboardItem
+    ? navigator.clipboard.write([new ClipboardItem({'text/plain': new Blob([plain], {type: 'text/plain'}),
+                                                    'text/html': new Blob([html], {type: 'text/html'})})])
+    : navigator.clipboard.writeText(plain);
+  copy.then(() => {
     document.getElementById('statusText').textContent = `P${t.page} 표 전체(${t.num_rows}행) 클립보드에 복사됨 - Excel에서 Ctrl+V`;
   });
 }
 
-async function saveExport(fmt, ext) {
+async function saveExport(fmt, ext, suffix = '') {
   const url = `/api/jobs/${currentJobId}/export/${fmt}`;
   if (!window.pywebview) { window.location.href = url; return; }
   const base = (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'tables') + '_tables';
   const status = document.getElementById('statusText');
   try {
-    const saved = await window.pywebview.api.save_export(url, `${base}.${ext}`);
+    const saved = await window.pywebview.api.save_export(url, `${base}${suffix}.${ext}`);
     if (saved) status.textContent = `저장됨: ${saved}`;
   } catch (e) {
     status.textContent = `저장 실패: ${e && e.message ? e.message : e} - 다른 폴더를 골라 다시 저장하세요.`;

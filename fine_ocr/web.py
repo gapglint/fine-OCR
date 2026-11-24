@@ -931,6 +931,7 @@ async def api_export(request: Request) -> Response:
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "csv": "text/csv; charset=utf-8",
+        "csv_excel": "text/csv; charset=utf-8",
         "md": "text/markdown; charset=utf-8",
         "json": "application/json; charset=utf-8",
     }
