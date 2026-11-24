@@ -372,6 +372,23 @@ class LineDecoder:
                     )
         return best
 
+    def _i_l_twins(self) -> bool:
+        """I and l have the same advance and, at the best sub-pixel phase, differ by at most one ClearType
+        filter step (1/6) anywhere."""
+        if not hasattr(self, "_il_twins_cache"):
+            tI, tl = self.bank.templates["I"], self.bank.templates["l"]
+            twins = getattr(tI, "advance", None) == getattr(tl, "advance", None)
+            if twins:
+                A, B = tI.ink_rgb, tl.ink_rgb
+                w = max(A.shape[1], B.shape[1])
+                A = np.pad(A, ((0, 0), (0, w - A.shape[1]), (0, 0)))
+                B = np.pad(B, ((0, 0), (0, w - B.shape[1]), (0, 0)))
+                twins = A.shape[0] == B.shape[0] and min(
+                    float(np.abs(A - np.roll(B, s, axis=1)).max()) for s in (-1, 0, 1)
+                ) <= 0.2
+            self._il_twins_cache = twins
+        return self._il_twins_cache
+
     def _pass2_verify_and_refine(
         self, canvas_rgb: np.ndarray, placements: List[GlyphPlacement]
     ) -> Tuple[List[GlyphPlacement], List[str]]:
@@ -522,7 +539,14 @@ class LineDecoder:
                     best_ch = "I" if sI < sl else "l"
                     pls[idx] = plI if best_ch == "I" else pll
                     margin = abs(sI - sl)
-                    if margin < 0.25:
+                    # some fonts draw I and l alike (Arial Bold 18: same advance, one ClearType step apart; the
+                    # choice was wrong on 'MBOI'). If the other letter passes the gates too, nothing picks one: review
+                    twins = False
+                    if margin >= 0.25 and self._i_l_twins():
+                        alt_pls = list(pls)
+                        alt_pls[idx] = pll if best_ch == "I" else plI
+                        twins = bool(self._evaluate_zero_trust(canvas_rgb, alt_pls, [])[6])
+                    if margin < 0.25 or twins:
                         low_margins.append(f"I/l@{idx}(margin={margin:.2f})")
 
         return pls, low_margins

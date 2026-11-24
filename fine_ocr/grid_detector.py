@@ -10,6 +10,7 @@ import numpy as np
 
 # Empirically measured Windows ClearType gamma transfer exponent for bg=128 vs bg=255
 GRAY_BG_GAMMA = 1.10
+LIGHT_BG_GAMMA = 1.20  # light grey header fills (~229): without it bold headers miss the MAE gate by ~0.01
 
 
 @dataclass
@@ -82,7 +83,7 @@ def normalize_cleartype_rgb(inner_rgb: np.ndarray) -> Tuple[np.ndarray, Tuple[fl
 
     # Standard dark text on light/gray/colored background
     # Apply ClearType gamma correction when background is significantly darker than white (e.g., bg=128)
-    gamma = GRAY_BG_GAMMA if bg_luma < 200.0 else 1.0
+    gamma = GRAY_BG_GAMMA if bg_luma < 200.0 else LIGHT_BG_GAMMA if bg_luma < 245.0 else 1.0
     valid_ch = bg_rgb >= 55.0
     ink_rgb = np.zeros_like(arr, dtype=np.float32)
 
