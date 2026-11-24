@@ -90,6 +90,61 @@ def _measure_font_height_for_target(
     return [est, est - 1, est + 1]
 
 
+RUN_PATCH = 12  # ink runs are resampled to RUN_PATCH x RUN_PATCH for the Hangul run classifier
+
+
+def ink_run_features(st: TextLineStrip) -> np.ndarray:
+    """One row per ink run of a line (columns with ink, split at blank columns; a Hangul syllable may split into
+    jamo parts): the run over the line's ink height resampled to RUN_PATCH x RUN_PATCH, then width / height and
+    mean ink. Shared by the classifier's training script and detection, so both see the same input."""
+    from PIL import Image
+
+    ink = st.ink
+    ry = np.where((ink > 0.30).any(axis=1))[0]
+    if len(ry) < 5:
+        return np.zeros((0, RUN_PATCH * RUN_PATCH + 2), np.float32)
+    band = ink[ry[0] : ry[-1] + 1].astype(np.float32)
+    h = band.shape[0]
+    col = (band > 0.14).any(axis=0)
+    feats = []
+    x = 0
+    while x < len(col):
+        if not col[x]:
+            x += 1
+            continue
+        x0 = x
+        while x < len(col) and col[x]:
+            x += 1
+        if x - x0 < 2:
+            continue
+        sub = band[:, x0:x]
+        patch = np.asarray(Image.fromarray(sub, mode="F").resize((RUN_PATCH, RUN_PATCH), Image.BILINEAR))
+        feats.append(np.concatenate([patch.ravel(), [(x - x0) / h, float(sub.mean())]]))
+    return np.asarray(feats, np.float32).reshape(-1, RUN_PATCH * RUN_PATCH + 2)
+
+
+_HANGUL_CLF = None
+
+
+def hangul_run_probs(st: TextLineStrip) -> Optional[np.ndarray]:
+    """P(run is Hangul) for each ink run, from a small MLP trained on rendered text (models/hangul_runs.npz).
+    None when the model file is missing (the hand rule below is used then)."""
+    global _HANGUL_CLF
+    if _HANGUL_CLF is None:
+        import os
+
+        path = os.path.join(os.path.dirname(__file__), "models", "hangul_runs.npz")
+        _HANGUL_CLF = dict(np.load(path)) if os.path.exists(path) else {}
+    if not _HANGUL_CLF:
+        return None
+    X = ink_run_features(st)
+    if len(X) == 0:
+        return X[:, 0]
+    m = _HANGUL_CLF
+    hid = np.tanh((X - m["mu"]) / m["sd"] @ m["W1"] + m["b1"])
+    return 1.0 / (1.0 + np.exp(-(hid @ m["W2"] + m["b2"]).ravel()))
+
+
 def estimate_font_heights_and_script(strips: List[TextLineStrip]) -> Tuple[List[int], bool, float]:
     """
     Analyze sample line strips from a table to automatically infer:
@@ -137,6 +192,14 @@ def estimate_font_heights_and_script(strips: List[TextLineStrip]) -> Tuple[List[
         return [-18, -17, -19], False, 13.0
 
     has_hangul = (square_blocks >= 2 and (square_blocks / max(1, total_blocks)) >= 0.06)
+    # Learned run classifier when its model ships: on fonts it never saw it found every Korean table
+    # (hand rule above: 31/96 missed, Gulim/Dotum syllables are too narrow for it) and called 1/118 Latin
+    # tables Korean (hand rule: 15). It only steers the font search; the pixel gates still judge every cell.
+    probs = [hangul_run_probs(st) for st in strips[:60]]
+    if probs and probs[0] is not None:
+        p = np.concatenate([q for q in probs if q is not None and len(q)] or [np.zeros(0)])
+        strong = int((p > 0.9).sum())
+        has_hangul = strong >= 2 and strong >= 0.06 * len(p)
     # In mixed Korean+English tables (e.g. 8 English/number cells + 4 Korean cells), 85th percentile
     # locks onto true Hangul syllable height instead of shorter Latin/digit cap height!
     obs_h = float(np.percentile(cap_heights, 85 if has_hangul else 35))
@@ -421,8 +484,12 @@ def _auto_detect_font(
                     pr = _fast_probe_hangul_font_height(all_strips[:40], face, weight, fh_cands)
                     if pr is not None:
                         ranked_ko.append((pr[0], face, weight, pr[1]))
-            ranked_ko.sort(reverse=True)
-            for _, face, weight, best_fh in ranked_ko[:4]:
+            # by probe score only: ties keep the priority order above (sorting the whole tuple ranked equal
+            # scores by font name, so 새굴림/바탕 came before 맑은 고딕). A probe without a Latin/digit-rich
+            # line scores every font 0.5 and tells nothing: then every candidate is tried, in priority order.
+            ranked_ko.sort(key=lambda t: t[0], reverse=True)
+            informative = any(t[0] != 0.5 for t in ranked_ko)
+            for _, face, weight, best_fh in ranked_ko[:4] if informative else ranked_ko:
                 fh_cands = _measure_font_height_for_target(face, weight, obs_h, use_hangul=True)
                 # Test ALL 3 candidate heights (e.g. [-19, -20, -18]) so exact height is never sliced off!
                 for fh in sorted(set([best_fh] + fh_cands), key=lambda v: abs(v - best_fh))[:3]:

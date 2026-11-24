@@ -5,6 +5,7 @@ python tools\make_icon.py
 python -m PyInstaller run_app.py --name fine_ocr --onedir --windowed --noconfirm --clean --noupx `
   --icon assets\icon.ico `
   --add-data "fine_ocr\static;fine_ocr\static" `
+  --add-data "fine_ocr\models;fine_ocr\models" `
   --exclude-module tkinter --exclude-module matplotlib --exclude-module scipy --exclude-module pymupdf --exclude-module fitz `
   --exclude-module pandas --exclude-module jedi --exclude-module IPython --exclude-module pydantic --exclude-module pydantic_core `
   --exclude-module lxml --exclude-module sqlite3 --exclude-module PIL.ImageQt --exclude-module PyQt5 --exclude-module PySide6

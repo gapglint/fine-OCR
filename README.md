@@ -1,13 +1,13 @@
 # fine_ocr
 
-PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. AI 없이 화면 폰트를 다시 그려 원본과 픽셀 단위로 대조하고, 대조에 실패한 셀은 반드시 "검수 필요" 로 표시함.
+PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. 글자를 AI 로 추측하지 않고 화면 폰트를 다시 그려 원본과 픽셀 단위로 대조하고, 대조에 실패한 셀은 반드시 "검수 필요" 로 표시함.
 
 <img src="assets/icon.png" width="64" alt="fine_ocr 아이콘">
 
 ## 무엇이 다른가
 
 - **틀린 셀이 조용히 통과하지 않음** - 셀마다 인식 결과를 같은 폰트로 다시 그려 원본 픽셀과 비교. 일치하지 않으면 주황색 표시 + 원본 확대 + 차이 히트맵 제공
-- **완전 오프라인** - 파일이 PC 밖으로 나가지 않음. 클라우드 · AI 모델 없음
+- **완전 오프라인** - 파일이 PC 밖으로 나가지 않음. 클라우드 없음. 글자 판정은 픽셀 대조만 씀 (한글이 있는 표인지 고르는 데만 작은 학습 모델 20KB 사용 - 폰트 찾는 순서만 바꾸고 판정에는 관여 안 함)
 - **문서에 맞춰 스스로 보정** - 처음 읽은 결과 중 모양이 증명된 글자로 그 문서의 실제 픽셀을 학습해 검수 셀을 줄임 (검증 기준은 낮추지 않음)
 - **폰트 자동 감지** - 설치된 폰트 중 맞는 폰트 · 크기 · 굵기를 표마다 찾음. 한글 11,172자 지원
 - **텍스트 PDF 는 바로 추출** - 글자 정보가 있는 PDF 는 원본 텍스트를 그대로 가져옴. 글자 대응표가 없는 PDF 의 깨진 글자 (`(cid:12)` 등) 는 검수로 표시
@@ -46,6 +46,12 @@ PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. AI 없�
 2. 주황색 셀 확인 · 수정 → **수정 & 검수완료** (`Enter`) 하면 다음 검수 셀로 이동. 픽셀이 똑같은 셀에는 함께 적용됨
 3. **Excel (.xlsx)** / **Word (.docx)** / **CSV** 저장, 또는 **표 전체 복사** 후 Excel 에 `Ctrl+V`. Excel · Word 는 원본 표 구조 (여러 단 머리글 · 병합 셀) 를 그대로 복구, Excel 은 표마다 시트 하나
 
+**CSV 두 종류** - `1.10` · `007` · `1-2` 같은 값을 Excel 이 숫자 · 날짜로 바꾸는 문제 때문
+
+- **CSV (원본 그대로)**: 읽은 글자 그대로. 메모장 · `find` 검색용. Excel 로 열면 `1.10` 이 `1.1` 로 보임
+- **CSV (숫자도 문자로)**: 숫자가 든 셀을 `="1.10"` 로 저장해 Excel 로 열어도 그대로 보임 (`…_excel.csv`)
+- 표 전체 복사 · Excel (.xlsx) 저장은 원래 글자 그대로 들어감
+
 **Word 는 페이지 전체를 복구** - 표 바깥 글자 (제목 · 본문 · 각주) 와 그림까지 원래 순서대로 넣음
 
 - 글자 정보가 있는 PDF: 원본 텍스트 그대로. 글자 크기 · 굵기 유지, 2단 편집은 왼쪽 단 → 오른쪽 단 순서, 줄바꿈된 문단은 한 문단으로
@@ -56,6 +62,7 @@ PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. AI 없�
 맞는 폰트를 못 찾은 표는 주황 안내가 뜸 → **글자 샘플 저장** 으로 이미지를 받아 폰트 식별 사이트 (예: WhatTheFont) 에서 이름을 찾고, 폰트 파일 (.ttf/.otf/.ttc) 을 **폰트 폴더** 에 넣은 뒤 다시 추출. 폰트는 설치되지 않고 이 프로그램에서만 쓰임.
 
 - 올린 파일 사본: `%TEMP%\fine_ocr_web_*` 에 임시 저장, 프로그램을 닫으면 삭제됨 (강제 종료 시 남을 수 있음)
+- 표는 CPU 코어 수에 맞춰 최대 6개 작업 프로세스가 나눠 읽음 (프로세스당 약 100MB). 이때 문서에서 배운 글자 정보가 `%TEMP%\fine_ocr_dec_*` 에 잠시 저장되고 끝나면 삭제됨
 
 ## 소스에서 실행
 
@@ -68,7 +75,9 @@ python -m fine_ocr.cli extract "문서.pdf" --out output --prefix result
 
 빌드: `pip install pyinstaller` + [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) 후 `powershell -File tools\build_exe.ps1` → `dist\` 에 setup.exe 와 zip
 
-테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`
+테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`
+
+한글 표 판별 모델 다시 만들기: `python tools\train_hangul_runs.py --final` (설치된 폰트로 글자를 그려 학습, 약 3분)
 
 ## 라이선스
 
