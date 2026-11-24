@@ -30,6 +30,40 @@ def _shown_rows(p: Dict[str, Any]) -> List[List[str]]:
     ]
 
 
+def _layout_cells(p: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Cells to place on a table sheet: the recovered layout, or header row + data rows when there is none."""
+    if p.get("layout"):
+        return p["layout"]["cells"]
+    cells = [{"r": 0, "c": c, "rs": 1, "cs": 1, "text": t, "verified": True, "header": True}
+             for c, t in enumerate(_columns_for_page(p))]
+    for r, (row, vrow) in enumerate(zip(_shown_rows(p), p["verified"]), start=1):
+        cells += [{"r": r, "c": c, "rs": 1, "cs": 1, "text": t, "verified": ok, "header": False}
+                  for c, (t, ok) in enumerate(zip(row, vrow))]
+    return cells
+
+
+def _write_table_sheet(ws, p, hdr_fill, hdr_font, body_font, warn_fill) -> None:
+    wrap = Alignment(vertical="center", wrap_text=True)
+    widths: Dict[int, int] = {}
+    for cell in _layout_cells(p):
+        text = cell["text"] or ("" if cell["verified"] else UNREAD)
+        r, c = cell["r"] + 1, cell["c"] + 1
+        x = ws.cell(row=r, column=c, value=text)
+        x.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True) if cell["header"] else wrap
+        x.font = hdr_font if cell["header"] else body_font
+        if not cell["verified"]:
+            x.fill = warn_fill
+        elif cell["header"]:
+            x.fill = hdr_fill
+        if cell["rs"] > 1 or cell["cs"] > 1:
+            ws.merge_cells(start_row=r, start_column=c, end_row=r + cell["rs"] - 1, end_column=c + cell["cs"] - 1)
+        if cell["cs"] == 1:
+            longest = max((len(s) for s in text.split("\n")), default=0)
+            widths[c] = max(widths.get(c, 8), min(40, longest + 2))
+    for c, w in widths.items():
+        ws.column_dimensions[openpyxl.utils.get_column_letter(c)].width = w
+
+
 def export_results(
     page_results: List[Dict[str, Any]],
     out_dir: str,
@@ -114,6 +148,12 @@ def export_results(
     for i, w in enumerate(widths[: len(headers)], start=1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
     ws.freeze_panes = "A2"
+    ws.title = "All_Tables"
+    # one sheet per table, laid out like the original (header levels, merged cells), before the flat sheet
+    for i, p in enumerate(page_results):
+        _write_table_sheet(wb.create_sheet(f"P{p['page']}_T{p.get('table_idx', 0) + 1}"[:31], index=i), p,
+                           hdr_fill, hdr_font, body_font, warn_fill)
+    wb.active = 0
     wb.save(xlsx_path)
     paths["xlsx"] = xlsx_path
 

@@ -27,7 +27,8 @@ from .font_backend import HAS_WIN32, enumerate_system_fonts
 from .font_detector import build_auto_decoder_for_grid
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import detect_tables
-from .line_decoder import DecodeResult, MultiFontDecoder, refine_with_document_glyphs
+from .line_decoder import DecodeResult, MultiFontDecoder, _merge_line_results, refine_with_document_glyphs
+from .structure import region_lines, table_regions
 from .pdf_loader import PDFImageLoader, list_pdf_fonts, unmapped_text_reason
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -77,6 +78,7 @@ class WebTableData:
     grid: Any = None  # kept for the self-calibration re-check pass
     decoder: Any = None  # font decoder used for this table (re-check, on-demand diff)
     font_fit: float = 1.0  # share of cells whose glyph shapes matched the chosen font
+    layout: Any = None  # original structure: {"rows", "cols", "cells": [{r, c, rs, cs, text, verified, header}]}
 
     def audit_count(self) -> int:
         # every unverified cell, also ones with no text (ink no font could reproduce)
@@ -105,6 +107,7 @@ class WebTableData:
             "has_image": self.page_rgb is not None,
             "cell_bboxes": self.cell_bboxes,
             "font_fit": round(self.font_fit, 3),
+            "layout": self.layout,
             "rows": self.rows,
             "verified": self.verified,
             "worst_char_ncc": [[round(x, 4) for x in r] for r in self.worst_char_ncc],
@@ -126,6 +129,7 @@ class WebTableData:
             "verified": self.verified,
             "worst_char_ncc": [[round(x, 4) for x in r] for r in self.worst_char_ncc],
             "worst_char_mae": [[round(x, 4) for x in r] for r in self.worst_char_mae],
+            "layout": self.layout,
         }
 
 
@@ -242,6 +246,40 @@ def _no_font_result(grid) -> tuple:
             for c in row
         ])
     return rows, details, []
+
+
+def _apply_layout(tbl: WebTableData) -> None:
+    """Recover header levels and merged cells; merged regions are read again as one cell each."""
+    ys, xs, regions = table_regions(tbl.page_rgb, tbl.grid)
+    data_row_at = {row[0].y0: i for i, row in enumerate(tbl.grid.rows) if row}
+    cells = []
+    for g in regions:
+        rows_here = [data_row_at[y] for y in ys[g.r0 : g.r1] if y in data_row_at] if not g.is_header else []
+        if rows_here and g.r1 - g.r0 == 1 and g.c1 - g.c0 == 1:
+            text, ok = tbl.rows[rows_here[0]][g.c0], tbl.verified[rows_here[0]][g.c0]
+        else:
+            lines = region_lines(tbl.page_rgb, g)
+            res = [tbl.decoder.decode_line_rgb(st.ink_rgb)[0] for st in lines]
+            merged = _merge_line_results([r for r in res if r.text or not r.verified], "")
+            text, ok = merged.text, merged.verified
+            if rows_here:  # merged data cell: the top-left grid cell carries it, the covered ones are empty
+                for di in rows_here:
+                    for c in range(g.c0, g.c1):
+                        first = di == rows_here[0] and c == g.c0
+                        tbl.rows[di][c] = text if first else ""
+                        tbl.verified[di][c] = ok if first else True
+                        tbl.reasons[di][c] = list(merged.audit_reasons) if first else []
+        cells.append({"r": g.r0, "c": g.c0, "rs": g.r1 - g.r0, "cs": g.c1 - g.c0,
+                      "text": text, "verified": bool(ok), "header": g.is_header})
+    tbl.layout = {"rows": len(ys) - 1, "cols": len(xs) - 1, "cells": cells}
+    heads = [x for x in cells if x["header"]]
+    if heads:  # column name = header texts over that column, top to bottom
+        names = []
+        for c in range(len(xs) - 1):
+            over = sorted((x for x in heads if x["c"] <= c < x["c"] + x["cs"]), key=lambda x: x["r"])
+            name = " / ".join(x["text"].replace("\n", " ") for x in over if x["text"]) or f"Col_{c + 1}"
+            names.append(name if all(x["verified"] for x in over) else f"{name} [?]")
+        tbl.columns = names
 
 
 def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
@@ -461,6 +499,9 @@ def _run_job_thread(job: ExtractionJob) -> None:
 
         if line_log:
             _recheck_with_document_glyphs(job, line_log)
+        for tbl in job.tables:
+            if tbl.grid is not None and tbl.page_rgb is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW:
+                _apply_layout(tbl)
 
         total_ne = sum(t.cell_count() for t in job.tables)
         total_aud = sum(t.audit_count() for t in job.tables)

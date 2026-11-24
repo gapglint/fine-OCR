@@ -59,7 +59,7 @@ python -m fine_ocr.cli extract "문서.pdf" --out output --prefix result
 
 빌드: `pip install pyinstaller` + [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) 후 `powershell -File tools\build_exe.ps1` → `dist\` 에 setup.exe 와 zip
 
-테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`
+테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`
 
 ## 라이선스
 

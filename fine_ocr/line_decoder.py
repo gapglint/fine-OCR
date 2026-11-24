@@ -40,6 +40,7 @@ class DecodeResult:
     font_profile: str = ""
     obs_canvas_rgb: Optional[np.ndarray] = None
     recon_canvas_rgb: Optional[np.ndarray] = None
+    glyph_ncc: List[Tuple[str, float]] = field(default_factory=list)  # per placed glyph, for learning
 
 
 SMALL_PUNCT = ".,'`’‘"
@@ -833,6 +834,7 @@ class LineDecoder:
                 font_profile=self.bank.profile_name,
                 obs_canvas_rgb=best_canvas if keep_canvases else None,
                 recon_canvas_rgb=recon_rgb if keep_canvases else None,
+                glyph_ncc=[(p.char, p.char_ncc) for p in best_pls],
             ),
             best_y,
         )
@@ -929,6 +931,16 @@ LOOKALIKE_CHARS = "Il1|!O0"
 PIXEL_TWINS = "Il|"
 
 
+ONE_OFF_MIN_NCC = 0.88
+
+
+def _one_glyph_off(res: "DecodeResult") -> bool:
+    if not all(r.startswith(("worst_char_mae", "worst_char_ncc")) for r in res.audit_reasons):
+        return False
+    off = [(c, n) for c, n in res.glyph_ncc if n < 0.945]
+    return len(off) == 1 and off[0][1] >= ONE_OFF_MIN_NCC and off[0][0] not in LOOKALIKE_CHARS
+
+
 def refine_with_document_glyphs(
     dec: "MultiFontDecoder", line_log: List[tuple], max_lines: int = 400
 ) -> Optional["MultiFontDecoder"]:
@@ -954,8 +966,16 @@ def refine_with_document_glyphs(
         # fully verified lines (every gate incl. MAE and margin passed): 1 0 O ! may be learned there; I l | never,
         # they are pixel-identical at small sizes and only spacing tells them apart
         verified = [(rgb, res.text, PIXEL_TWINS, y) for rgb, res, y in mine if res.verified]
-        # forced alignment is the slow part: cap both sets
-        pairs = mae_only[:max_lines] + verified[: max_lines // 2]
+        # one glyph drawn differently in this document (e.g. a 'w' with thinner diagonals): every other glyph
+        # matched, nothing unexplained, no close alternative, and that one glyph still fits fairly (NCC >= 0.88).
+        # Without it such a glyph can never be learned and its cells stay in review forever.
+        one_off = [
+            (rgb, res.text, LOOKALIKE_CHARS, y)
+            for rgb, res, y in mine
+            if not res.verified and _one_glyph_off(res)
+        ]
+        # forced alignment is the slow part: cap the sets
+        pairs = mae_only[:max_lines] + verified[: max_lines // 2] + one_off[: max_lines // 2]
         if pairs and d.bank.add_document_phases(pairs, exclude="", min_match_ncc=0.72):
             learned_any = True
             d = LineDecoder(d.bank, hangul_bank=d.hangul_bank, require_calibrated=d.require_calibrated)
