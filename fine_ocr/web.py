@@ -259,13 +259,19 @@ def _apply_layout(tbl: WebTableData) -> None:
     ys, xs, regions = table_regions(tbl.page_rgb, tbl.grid)
     data_row_at = {row[0].y0: i for i, row in enumerate(tbl.grid.rows) if row}
     cells = []
+    plan = []
     for g in regions:
         rows_here = [data_row_at[y] for y in ys[g.r0 : g.r1] if y in data_row_at] if not g.is_header else []
-        if rows_here and g.r1 - g.r0 == 1 and g.c1 - g.c0 == 1:
+        reuse = rows_here and g.r1 - g.r0 == 1 and g.c1 - g.c0 == 1
+        plan.append((g, rows_here, None if reuse else region_lines(tbl.page_rgb, g)))
+    # every line to read again, in one batch over the worker processes
+    flat = [st.ink_rgb for _, _, lines in plan if lines for st in lines]
+    read = iter(tbl.decoder.decode_lines(flat) if flat else [])
+    for g, rows_here, lines in plan:
+        if lines is None:
             text, ok = tbl.rows[rows_here[0]][g.c0], tbl.verified[rows_here[0]][g.c0]
         else:
-            lines = region_lines(tbl.page_rgb, g)
-            res = [tbl.decoder.decode_line_rgb(st.ink_rgb)[0] for st in lines]
+            res = [next(read) for _ in lines]
             merged = _merge_line_results([r for r in res if r.text or not r.verified], "")
             text, ok = merged.text, merged.verified
             if rows_here:  # merged data cell: the top-left grid cell carries it, the covered ones are empty

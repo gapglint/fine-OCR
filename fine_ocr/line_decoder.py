@@ -1063,6 +1063,19 @@ class MultiFontDecoder:
                 line_log.extend(log)
         return [t for t, _, _ in out], [d for _, d, _ in out]
 
+    def decode_lines(self, strips: List[np.ndarray]) -> List[DecodeResult]:
+        """decode_line_rgb of each strip (no baseline hint), spread over the worker processes: same results."""
+        pool = _row_pool() if len(strips) >= POOL_MIN_ROWS else None
+        if pool is not None:
+            path = _decoder_file(self)
+            n = max(1, -(-len(strips) // (3 * _POOL_WORKERS)))
+            try:
+                futs = [pool.submit(_decode_lines_worker, path, strips[i : i + n]) for i in range(0, len(strips), n)]
+                return [r for f in futs for r in f.result()]
+            except BrokenProcessPool:
+                _disable_pool()
+        return [self.decode_line_rgb(st)[0] for st in strips]
+
     @staticmethod
     def _skipped_row(row):
         return [""] * len(row), [None] * len(row), []
@@ -1115,7 +1128,7 @@ class MultiFontDecoder:
 
 
 # ---- worker processes for MultiFontDecoder.decode_table ----
-POOL_MIN_ROWS = 6  # smaller tables: starting the work elsewhere costs more than it saves
+POOL_MIN_ROWS = 2  # a task costs a few ms; one row is not worth sending
 _POOL_WORKERS = max(1, min(6, (os.cpu_count() or 2) // 2))  # physical cores; each worker holds ~100 MB
 _pool: Optional[ProcessPoolExecutor] = None
 _pool_dir: Optional[str] = None
@@ -1179,11 +1192,21 @@ def _decoder_file(dec: "MultiFontDecoder") -> str:
     return path
 
 
-def _decode_rows_worker(path: str, rows, keep: bool, want_log: bool, only_cells: Optional[set]):
+def _worker_decoder(path: str) -> "MultiFontDecoder":
     dec = _worker_decoders.get(path)
     if dec is None:
         if len(_worker_decoders) >= 4:
             _worker_decoders.pop(next(iter(_worker_decoders)))
         with open(path, "rb") as f:
             dec = _worker_decoders[path] = pickle.load(f)
+    return dec
+
+
+def _decode_rows_worker(path: str, rows, keep: bool, want_log: bool, only_cells: Optional[set]):
+    dec = _worker_decoder(path)
     return [(ri, dec._decode_row(ri, row, keep, want_log, only_cells)) for ri, row in rows]
+
+
+def _decode_lines_worker(path: str, strips):
+    dec = _worker_decoder(path)
+    return [dec.decode_line_rgb(st)[0] for st in strips]

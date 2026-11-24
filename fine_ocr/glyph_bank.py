@@ -380,10 +380,13 @@ class GlyphBank:
         N = len(chars)
         col_energy = np.cumsum(np.concatenate([[0.0], (canvas * canvas).sum(axis=(0, 2))]))
 
+        # plain Python lists: numpy scalar indexing made this loop most of the learning time (same arithmetic
+        # in the same order, so the alignment is unchanged)
         INF = 1e18
-        dp = np.full((N, W + 1), INF, dtype=np.float64)
-        back_x0 = np.full((N, W + 1), -1, dtype=np.int32)
-        back_prev = np.full((N, W + 1), -1, dtype=np.int32)
+        dp = [[INF] * (W + 1) for _ in range(N)]
+        back_x0 = [[-1] * (W + 1) for _ in range(N)]
+        back_prev = [[-1] * (W + 1) for _ in range(N)]
+        ce = col_energy.tolist()
 
         for i, ch in enumerate(chars):
             tmpl = self.templates[ch]
@@ -395,12 +398,12 @@ class GlyphBank:
             # Transpose to (W-tw+1, H, tw, 3)
             patches = windows.transpose(1, 0, 3, 2)
             diff = patches - tmpl.ink_rgb[None, :, :, :]
-            sse = (diff * diff).sum(axis=(1, 2, 3))
+            sse = (diff * diff).sum(axis=(1, 2, 3)).tolist()
 
             if i == 0:
                 for x0 in range(min(5, W - tw + 1)):
-                    dp[0, x0 + tw] = float(col_energy[x0]) + float(sse[x0])
-                    back_x0[0, x0 + tw] = x0
+                    dp[0][x0 + tw] = ce[x0] + sse[x0]
+                    back_x0[0][x0 + tw] = x0
             else:
                 prev_tmpl = self.templates[chars[i - 1]]
                 exp_gap = prev_tmpl.rsb + tmpl.lsb + (self.space_width if has_space_before[i] else 0.0)
@@ -408,26 +411,28 @@ class GlyphBank:
                 max_gap = int(np.ceil(exp_gap)) + 3
                 min_gap = max(1, min_gap) if has_space_before[i] else max(-2, min_gap)
 
-                valid_prev = np.where(dp[i - 1] < INF * 0.5)[0]
-                for xp in valid_prev:
-                    base_c = dp[i - 1, xp]
-                    x0_lo = max(0, int(xp) + min_gap)
-                    x0_hi = min(W - tw, int(xp) + max_gap)
+                prev, cur, bx, bp = dp[i - 1], dp[i], back_x0[i], back_prev[i]
+                for xp in range(W + 1):
+                    base_c = prev[xp]
+                    if base_c >= INF * 0.5:
+                        continue
+                    x0_lo = max(0, xp + min_gap)
+                    x0_hi = min(W - tw, xp + max_gap)
                     for x0 in range(x0_lo, x0_hi + 1):
-                        gap_bg = float(col_energy[x0] - col_energy[xp]) if x0 > xp else 0.0
+                        gap_bg = ce[x0] - ce[xp] if x0 > xp else 0.0
                         gap_pen = 0.10 * ((x0 - xp - exp_gap) ** 2)
-                        cand = base_c + gap_bg + float(sse[x0]) + gap_pen
+                        cand = base_c + gap_bg + sse[x0] + gap_pen
                         xe = x0 + tw
-                        if cand < dp[i, xe]:
-                            dp[i, xe] = cand
-                            back_x0[i, xe] = x0
-                            back_prev[i, xe] = xp
+                        if cand < cur[xe]:
+                            cur[xe] = cand
+                            bx[xe] = x0
+                            bp[xe] = xp
 
         best_end = -1
         best_cost = INF
         for xe in range(max(0, W - 5), W + 1):
-            if dp[N - 1, xe] < INF * 0.5:
-                c = dp[N - 1, xe] + float(col_energy[W] - col_energy[xe])
+            if dp[N - 1][xe] < INF * 0.5:
+                c = dp[N - 1][xe] + (ce[W] - ce[xe])
                 if c < best_cost:
                     best_cost = c
                     best_end = xe
@@ -439,14 +444,14 @@ class GlyphBank:
         for i in range(N - 1, -1, -1):
             ch = chars[i]
             tmpl = self.templates[ch]
-            x0 = int(back_x0[i, xe])
+            x0 = back_x0[i][xe]
             patch = canvas[:, x0 : x0 + tmpl.width, :]
             p_flat = patch.ravel()
             t_flat = tmpl.ink_rgb.ravel()
             denom = float(np.linalg.norm(p_flat) * np.linalg.norm(t_flat))
             ncc = float(np.dot(p_flat, t_flat) / denom) if denom > 1e-6 else 0.0
             placements.append((ch, x0, tmpl.width, ncc))
-            xe = int(back_prev[i, xe])
+            xe = back_prev[i][xe]
         placements.reverse()
         return best_cost, placements
 
