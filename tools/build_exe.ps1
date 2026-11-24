@@ -11,4 +11,14 @@ python -m PyInstaller run_app.py --name fine_ocr --onedir --windowed --noconfirm
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 $ver = (python -c "import fine_ocr; print(getattr(fine_ocr, '__version__', '0.0.0'))").Trim()
 Compress-Archive -Path dist\fine_ocr -DestinationPath "dist\fine_ocr-$ver-windows-x64.zip" -Force
-Get-ChildItem dist\*.zip | Select-Object Name, @{n="MB"; e={[math]::Round($_.Length / 1MB, 1)}}
+
+# Installer (Inno Setup 6: winget install JRSoftware.InnoSetup)
+$iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+  Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($iscc) {
+  & $iscc /Q "/DMyAppVersion=$ver" installer\fine_ocr.iss
+  if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+} else {
+  Write-Warning "Inno Setup not found: setup.exe skipped (zip only)"
+}
+Get-ChildItem dist\fine_ocr-$ver-* | Select-Object Name, @{n="MB"; e={[math]::Round($_.Length / 1MB, 1)}}
