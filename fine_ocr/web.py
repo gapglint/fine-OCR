@@ -26,8 +26,9 @@ from .exporter import export_results
 from .font_backend import HAS_WIN32, enumerate_system_fonts
 from .font_detector import build_auto_decoder_for_grid
 from .glyph_bank import GlyphBank, MultiFontBank
-from .grid_detector import detect_tables
+from .grid_detector import CellBox, TableGrid, TextLineStrip, detect_tables
 from .line_decoder import DecodeResult, MultiFontDecoder, _merge_line_results, refine_with_document_glyphs
+from .page_text import SHAPE_NCC as SHAPE_NCC_TEXT, raster_blocks
 from .structure import region_lines, table_regions
 from .pdf_loader import PDFImageLoader, list_pdf_fonts, unmapped_text_reason
 
@@ -79,6 +80,7 @@ class WebTableData:
     decoder: Any = None  # font decoder used for this table (re-check, on-demand diff)
     font_fit: float = 1.0  # share of cells whose glyph shapes matched the chosen font
     layout: Any = None  # original structure: {"rows", "cols", "cells": [{r, c, rs, cs, text, verified, header}]}
+    pos: tuple = (0.0, 0.0, 1.0, 0.0)  # (x0, top, x1, bottom) as page shares: where the Word rebuild puts it
 
     def audit_count(self) -> int:
         # every unverified cell, also ones with no text (ink no font could reproduce)
@@ -130,6 +132,7 @@ class WebTableData:
             "worst_char_ncc": [[round(x, 4) for x in r] for r in self.worst_char_ncc],
             "worst_char_mae": [[round(x, 4) for x in r] for r in self.worst_char_mae],
             "layout": self.layout,
+            "pos": self.pos,
         }
 
 
@@ -151,6 +154,7 @@ class ExtractionJob:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     created_at: float = field(default_factory=time.time)
     pdf_fonts: List[str] = field(default_factory=list)  # font names the PDF declares (font-finder hint)
+    page_blocks: Dict[int, list] = field(default_factory=dict)  # text and pictures outside tables (page_text)
 
 
 JOBS: Dict[str, ExtractionJob] = {}
@@ -193,6 +197,8 @@ def _verified_count(details) -> int:
 
 
 MAX_FONT_DETECTIONS = 6  # per job: font detection is the slow step (several seconds per table)
+TEXT_FONT_DETECTIONS = 3  # per job, for titles outside tables (quick search only)
+TEXT_BUDGET_S = 60.0  # per job, reading text outside tables; later lines are kept as pictures
 
 
 def _font_fits(d) -> bool:
@@ -333,6 +339,53 @@ def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
                     tbl.recon_canvases[(ri, ci)] = d.recon_canvas_rgb
 
 
+def _raster_pos(content, grid) -> tuple:
+    """Table box as page shares; the OCR'd image is assumed to span the page width."""
+    ih, iw = content.image.rgb.shape[:2]
+    y = lambda py: content.image_y0 + content.image_hfrac * py / ih
+    return (grid.v_lines[0] / iw, y(grid.h_lines[0]), grid.v_lines[-1] / iw, y(grid.h_lines[-1]))
+
+
+def _read_page_text(job: ExtractionJob, raster_pages: Dict[int, np.ndarray], decs: List[MultiFontDecoder]) -> None:
+    """Text and figures outside the tables of screenshot pages, for the Word page rebuild. Titles are usually
+    another size: a line no known font draws gets a quick font search (own cap, after the tables)."""
+    decs = list(decs)
+    found = [0]
+    t_end = time.perf_counter() + TEXT_BUDGET_S
+
+    def decode(strip: np.ndarray):
+        if time.perf_counter() > t_end:  # scans: no font fits and every line would try them all
+            return "", False, 0.0  # kept as a picture
+        best = None
+        for d in decs:
+            r = d.decode_line_rgb(strip)[0]
+            if r.verified:
+                return r.text, True, r.worst_char_ncc
+            if best is None or r.worst_char_ncc > best.worst_char_ncc:
+                best = r
+        if (best is None or best.worst_char_ncc < SHAPE_NCC_TEXT) and found[0] < TEXT_FONT_DETECTIONS:
+            found[0] += 1
+            h, w = strip.shape[:2]
+            cell = CellBox(0, 0, 0, 0, w, h, False, False, (255 * (1 - strip)).astype(np.uint8), lines=[
+                TextLineStrip(0, h, (255 * (1 - strip)).astype(np.uint8), strip, strip.mean(axis=2))])
+            dec, _ = _new_decoder(TableGrid([0, h], [0, w], 0, 1, 1, h, [[cell]]), None, full_search=False)
+            decs.append(dec)
+            r = dec.decode_line_rgb(strip)[0]
+            if best is None or r.verified or r.worst_char_ncc > best.worst_char_ncc:
+                best = r
+        return (best.text, best.verified, best.worst_char_ncc) if best else ("", False, 0.0)
+
+    for pn, rgb in raster_pages.items():
+        if job.cancel_event.is_set():
+            return
+        rects = [(t.grid.v_lines[0], t.grid.h_lines[0], t.grid.v_lines[-1], t.grid.h_lines[-1])
+                 for t in job.tables if t.page == pn and t.grid is not None]
+        try:
+            job.page_blocks[pn] = raster_blocks(rgb, rects, decode)
+        except Exception:  # the Word page text is extra: never fail the job over it
+            job.page_blocks[pn] = []
+
+
 def _run_job_thread(job: ExtractionJob) -> None:
     try:
         primary_bank: Optional[GlyphBank] = None
@@ -348,6 +401,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
         low_fit_tables = 0  # tables no available font matches (font likely missing on this PC)
         # auto mode only: lines seen on pass 1, used to learn this document's glyph pixels
         line_log: Optional[list] = [] if primary_bank is None else None
+        raster_pages: Dict[int, np.ndarray] = {}
 
         with PDFImageLoader(job.file_path) as loader:
             main_pages = loader.list_main_table_pages() if job.page_spec.lower() == "main" else None
@@ -389,9 +443,16 @@ def _run_job_thread(job: ExtractionJob) -> None:
                                 worst_char_mae=[[0.0] * len(r) for r in body],
                                 reasons=[[[i] if i else [] for i in r] for r in issues],
                                 elapsed_ms=elapsed,
+                                pos=vt.pos,
                             )
                         )
                 n_vec = len(content.vector_tables)  # raster tables on the same page are numbered after these
+                try:
+                    job.page_blocks[pnum] = loader.page_blocks(pnum, content)
+                except Exception:  # the Word page text is extra: never lose the tables over it
+                    job.page_blocks[pnum] = []
+                if content.image is not None and len(content.embedded_text) < 40:
+                    raster_pages[pnum] = content.image.rgb  # screenshot page: its free text is OCR'd at the end
 
                 if content.image is None:
                     job.done_pages = step_i
@@ -493,6 +554,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             grid=grid,
                             decoder=dec_used,
                             font_fit=_fit_ratio(details),
+                            pos=_raster_pos(content, grid),
                         )
                     )
 
@@ -503,6 +565,9 @@ def _run_job_thread(job: ExtractionJob) -> None:
         for tbl in job.tables:
             if tbl.grid is not None and tbl.page_rgb is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW:
                 _apply_layout(tbl)
+        if raster_pages and not job.cancel_event.is_set():
+            job.message = "표 바깥 글자 읽는 중..."
+            _read_page_text(job, raster_pages, [d for d, _ in decoders])
 
         total_ne = sum(t.cell_count() for t in job.tables)
         total_aud = sum(t.audit_count() for t in job.tables)
@@ -837,7 +902,7 @@ async def api_export(request: Request) -> Response:
         return FileResponse(ap["html"], media_type="text/html; charset=utf-8")
 
     payload = [t.to_export_dict() for t in job.tables]
-    paths = export_results(payload, out_dir, prefix=prefix)
+    paths = export_results(payload, out_dir, prefix=prefix, page_blocks=job.page_blocks)
     if fmt not in paths:
         return JSONResponse({"error": f"지원하지 않는 포맷: {fmt}"}, status_code=400)
 

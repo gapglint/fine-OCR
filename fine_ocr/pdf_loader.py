@@ -71,7 +71,8 @@ def list_pdf_fonts(path: str) -> List[str]:
 @dataclass
 class VectorTable:
     rows: List[List[str]]
-    bbox: Optional[tuple] = None
+    bbox: Optional[tuple] = None  # (x0, top, x1, bottom) in pdfplumber page coordinates
+    pos: tuple = (0.0, 0.0, 1.0, 0.0)  # (x0, top, x1, bottom) as shares of the page width / height
 
 
 @dataclass
@@ -81,6 +82,8 @@ class PageContent:
     image: Optional[PageImage] = None
     vector_tables: List[VectorTable] = field(default_factory=list)
     embedded_text: str = ""
+    image_y0: float = 0.0  # where the OCR'd image sits on the page (share of the page height)
+    image_hfrac: float = 1.0
 
 
 class PDFImageLoader:
@@ -188,20 +191,40 @@ class PDFImageLoader:
         if has_text:
             plumber = self._get_plumber()
             ppage = plumber.pages[page_num - 1]
-            raw_tables = ppage.extract_tables() or []
-            for rt in raw_tables:
+            pw_, ph_ = float(ppage.width), float(ppage.height)
+            for ft in ppage.find_tables():
                 cleaned = [
                     [(c.strip() if isinstance(c, str) else "") for c in row]
-                    for row in rt
+                    for row in ft.extract()
                     if any(isinstance(c, str) and c.strip() for c in row)
                 ]
                 if cleaned:
-                    vtables.append(VectorTable(rows=cleaned))
+                    vtables.append(VectorTable(rows=cleaned, bbox=tuple(ft.bbox), pos=(
+                        ft.bbox[0] / pw_, ft.bbox[1] / ph_, ft.bbox[2] / pw_, ft.bbox[3] / ph_)))
 
         # mode names the primary route; a page may carry both vector tables and an image to OCR
         mode = "vector_tables" if vtables else ("raster" if image is not None else "text_only")
+        y0, hfrac = 0.0, 1.0
+        if image is not None:
+            ph = self._doc[page_num - 1].get_size()[1]
+            _, bottom, _, top = max(imgs, key=lambda o: o.get_metadata().width * o.get_metadata().height).get_bounds()
+            y0, hfrac = max(0.0, (ph - top) / ph), max(1e-3, (top - bottom) / ph)
         return PageContent(
-            page_num=page_num, mode=mode, image=image, vector_tables=vtables, embedded_text=embedded_text
+            page_num=page_num, mode=mode, image=image, vector_tables=vtables, embedded_text=embedded_text,
+            image_y0=y0, image_hfrac=hfrac,
+        )
+
+    def page_blocks(self, page_num: int, content: PageContent) -> list:
+        """Text-layer lines and pictures outside the vector tables (page_text.vector_blocks)."""
+        from .page_text import vector_blocks
+
+        if self.is_image_file or len(content.embedded_text) < 1:
+            return []
+        return vector_blocks(
+            self._get_plumber().pages[page_num - 1],
+            self._doc[page_num - 1],
+            [vt.bbox for vt in content.vector_tables if vt.bbox],
+            skip_big_image=content.image is not None,
         )
 
     def list_main_table_pages(self) -> List[int]:

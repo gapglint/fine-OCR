@@ -109,40 +109,98 @@ def _docx_table(p: Dict[str, Any]) -> str:
     return "".join(out)
 
 
-def _write_docx(path: str, page_results: List[Dict[str, Any]]) -> None:
-    """Minimal .docx (no python-docx/lxml dependency): a heading and the rebuilt table per extracted table."""
+def _docx_paragraph(b: Dict[str, Any]) -> str:
+    """A text block; text the pixels did not prove is shaded like a review cell."""
+    from xml.sax.saxutils import escape
+
+    rpr = ("<w:b/>" if b.get("bold") else "") + f'<w:sz w:val="{int(round(2 * b.get("pt", 10)))}"/>'
+    if not b.get("verified", True):
+        rpr += '<w:shd w:val="clear" w:color="auto" w:fill="FFF2CC"/>'
+    return (f'<w:p><w:pPr><w:spacing w:before="0" w:after="60" w:line="240" w:lineRule="auto"/></w:pPr>'
+            f'<w:r><w:rPr>{rpr}</w:rPr><w:t xml:space="preserve">{escape(b["text"])}</w:t></w:r></w:p>')
+
+
+def _docx_picture(n: int, w_px: int, h_px: int) -> str:
+    emu = 9525  # per pixel at 96 dpi
+    scale = min(1.0, 15000 * 635 / max(1, w_px * emu))  # fit the usable page width
+    cx, cy = int(w_px * emu * scale), int(h_px * emu * scale)
+    return (f'<w:p><w:r><w:drawing><wp:inline><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{n}" name="Picture {n}"/>'
+            '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            '<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            f'<pic:nvPicPr><pic:cNvPr id="{n}" name="image{n}.png"/><pic:cNvPicPr/></pic:nvPicPr>'
+            f'<pic:blipFill><a:blip r:embed="rImg{n}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+            f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>'
+            "</wp:inline></w:drawing></w:r></w:p>")
+
+
+def _write_docx(path: str, page_results: List[Dict[str, Any]], page_blocks: Dict[int, List[dict]] = None) -> None:
+    """Minimal .docx (no python-docx/lxml dependency). With page_blocks (text and pictures outside the tables)
+    each page is rebuilt top to bottom; without, a heading and the rebuilt table per extracted table."""
     import zipfile
     from xml.sax.saxutils import escape
 
-    body = []
-    for p in page_results:
-        title = f"Page {p['page']} · Table {p.get('table_idx', 0) + 1}"
-        body.append(f'<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="26"/></w:rPr>'
-                    f"<w:t>{escape(title)}</w:t></w:r></w:p>")
-        body.append(_docx_table(p))
-        body.append("<w:p/>")
-    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    from .page_text import reading_order
+
+    body, media = [], []
+    if page_blocks is None:
+        for p in page_results:
+            title = f"Page {p['page']} · Table {p.get('table_idx', 0) + 1}"
+            body.append(f'<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="26"/></w:rPr>'
+                        f"<w:t>{escape(title)}</w:t></w:r></w:p>")
+            body.append(_docx_table(p))
+            body.append("<w:p/>")
+    else:
+        pages = sorted({p["page"] for p in page_results} | set(page_blocks))
+        for i, pn in enumerate(pages):
+            if i:
+                body.append('<w:p><w:r><w:br w:type="page"/></w:r></w:p>')
+            items = [{"kind": "table", "x0": x0, "y": y0, "x1": x1, "y1": y1, "table": p}
+                     for p in page_results if p["page"] == pn for x0, y0, x1, y1 in [p.get("pos") or (0, 0, 1, 0)]]
+            for it in reading_order(items + list(page_blocks.get(pn, []))):
+                if it["kind"] == "table":
+                    body.append(_docx_table(it["table"]))
+                    body.append("<w:p/>")
+                elif it["kind"] == "text":
+                    body.append(_docx_paragraph(it))
+                else:
+                    media.append(it["png"])
+                    body.append(_docx_picture(len(media), it["w"], it["h"]))
+    ns = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+          'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"')
     document = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document {ns}><w:body>{"".join(body)}'
                 '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>'
                 '<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr></w:body></w:document>')
+    rels = "".join(
+        f'<Relationship Id="rImg{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image{n}.png"/>'
+        for n in range(1, len(media) + 1))
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml",
                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
                    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-                   '<Default Extension="xml" ContentType="application/xml"/>'
+                   '<Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>'
                    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
         z.writestr("_rels/.rels",
                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/_rels/document.xml.rels",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   f"{rels}</Relationships>")
         z.writestr("word/document.xml", document)
+        for n, png in enumerate(media, 1):
+            z.writestr(f"word/media/image{n}.png", png)
 
 
 def export_results(
     page_results: List[Dict[str, Any]],
     out_dir: str,
     prefix: str = "extracted_tables",
+    page_blocks: Dict[int, List[dict]] = None,
 ) -> Dict[str, str]:
-    """Write extracted tables to JSON, CSV, Excel (.xlsx), and Markdown."""
+    """Write extracted tables to JSON, CSV, Excel (.xlsx), Word and Markdown. page_blocks: text and pictures
+    outside the tables per page (page_text), so the Word file rebuilds whole pages."""
     os.makedirs(out_dir, exist_ok=True)
     paths: Dict[str, str] = {}
 
@@ -231,7 +289,7 @@ def export_results(
 
     # Word: the same rebuilt tables
     docx_path = os.path.join(out_dir, f"{prefix}.docx")
-    _write_docx(docx_path, page_results)
+    _write_docx(docx_path, page_results, page_blocks)
     paths["docx"] = docx_path
     paths["xlsx"] = xlsx_path
 

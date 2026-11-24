@@ -36,3 +36,20 @@ xml = zipfile.ZipFile(paths["docx"]).read("word/document.xml").decode("utf-8")
 assert '<w:gridSpan w:val="2"/>' in xml and '<w:vMerge w:val="restart"/>' in xml and "<w:vMerge/>" in xml, xml
 assert UNREAD in xml and 'w:fill="FFF2CC"' in xml and xml.count("<w:tr>") == 3
 print("PASS docx")
+
+# Word, whole page: text and a picture outside the table, in page order; unproven text shaded
+from fine_ocr.page_text import png_bytes  # noqa: E402
+import numpy as np  # noqa: E402
+
+blocks = {1: [{"y": 0.9, "kind": "text", "text": "Footer note", "verified": False, "pt": 9, "bold": False},
+              {"y": 0.0, "kind": "text", "text": "Device Table", "verified": True, "pt": 16, "bold": True},
+              {"y": 0.5, "kind": "image", "png": png_bytes(np.zeros((4, 6, 3), np.uint8)), "w": 6, "h": 4}],
+          2: [{"y": 0.1, "kind": "text", "text": "Text-only page", "verified": True, "pt": 10, "bold": False}]}
+paths = export_results([dict(tables[0], layout=layout, pos=(0.05, 0.2, 0.95, 0.4))], tempfile.mkdtemp(), page_blocks=blocks)
+z = zipfile.ZipFile(paths["docx"])
+xml = z.read("word/document.xml").decode("utf-8")
+order = [xml.index(s) for s in ("Device Table", "<w:tbl>", "<w:drawing>", "Footer note", 'w:type="page"', "Text-only page")]
+assert order == sorted(order), order
+assert xml.count('w:fill="FFF2CC"') >= 2 and "word/media/image1.png" in z.namelist()
+assert 'Target="media/image1.png"' in z.read("word/_rels/document.xml.rels").decode()
+print("PASS docx page")
