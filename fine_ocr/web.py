@@ -24,10 +24,10 @@ from .auditor import AuditItem, _make_diff_heatmap, write_audit_report
 from .cli import _detect_table_columns
 from .exporter import export_results
 from .font_backend import HAS_WIN32, enumerate_system_fonts
-from .font_detector import build_auto_decoder_for_grid
+from .font_detector import _measure_font_height_for_target, build_auto_decoder_for_grid, estimate_font_heights_and_script
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import CellBox, TableGrid, TextLineStrip, detect_tables
-from .line_decoder import DecodeResult, MultiFontDecoder, _merge_line_results, refine_with_document_glyphs
+from .line_decoder import DecodeResult, LineDecoder, MultiFontDecoder, _merge_line_results, refine_with_document_glyphs
 from .page_text import SHAPE_NCC as SHAPE_NCC_TEXT, raster_blocks
 from .structure import region_lines, table_regions
 from .pdf_loader import PDFImageLoader, list_pdf_fonts, unmapped_text_reason
@@ -312,8 +312,6 @@ def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
         if dec2 is None:
             continue
         tbl.decoder = dec2
-        if any(c.endswith("[?]") for c in tbl.columns):  # header names get the learned glyphs too
-            tbl.columns = _detect_table_columns(tbl.grid, dec2, None)
         job.message = f"검수 셀 재확인 중... ({i}/{len(pending)})"
         todo = {
             (ri, ci)
@@ -351,6 +349,7 @@ def _read_page_text(job: ExtractionJob, raster_pages: Dict[int, np.ndarray], dec
     another size: a line no known font draws gets a quick font search (own cap, after the tables)."""
     decs = list(decs)
     found = [0]
+    tried: set = set()  # (face, height, weight) already tried on a title line
     t_end = time.perf_counter() + TEXT_BUDGET_S
 
     def decode(strip: np.ndarray):
@@ -363,11 +362,30 @@ def _read_page_text(job: ExtractionJob, raster_pages: Dict[int, np.ndarray], dec
                 return r.text, True, r.worst_char_ncc
             if best is None or r.worst_char_ncc > best.worst_char_ncc:
                 best = r
+        h, w = strip.shape[:2]
+        line = TextLineStrip(0, h, (255 * (1 - strip)).astype(np.uint8), strip, strip.mean(axis=2))
+        if best is None or best.worst_char_ncc < SHAPE_NCC_TEXT:
+            # a title is usually the document's own font at another size: try that first (glyph sets build in ms)
+            obs_h = estimate_font_heights_and_script([line])[2]
+            for face in dict.fromkeys(d.primary.bank.font_face for d in decs):
+                for weight in (700, 400):
+                    # one line's ink height misleads (ascenders, descenders, digits only): sweep outwards
+                    est = _measure_font_height_for_target(face, weight, obs_h, False)[0]
+                    for fh in sorted(range(-int(obs_h), -int(obs_h * 1.5) - 1, -1), key=lambda f: abs(f - est)):
+                        if (face, fh, weight) in tried:
+                            continue
+                        tried.add((face, fh, weight))
+                        dec = MultiFontDecoder(LineDecoder(GlyphBank.from_windows_gdi(font_face=face, font_height=fh, weight=weight)))
+                        r = dec.decode_line_rgb(strip)[0]
+                        if r.verified or r.worst_char_ncc >= SHAPE_NCC_TEXT:
+                            decs.append(dec)
+                        if best is None or r.verified or r.worst_char_ncc > best.worst_char_ncc:
+                            best = r
+                        if r.verified:
+                            return r.text, True, r.worst_char_ncc
         if (best is None or best.worst_char_ncc < SHAPE_NCC_TEXT) and found[0] < TEXT_FONT_DETECTIONS:
             found[0] += 1
-            h, w = strip.shape[:2]
-            cell = CellBox(0, 0, 0, 0, w, h, False, False, (255 * (1 - strip)).astype(np.uint8), lines=[
-                TextLineStrip(0, h, (255 * (1 - strip)).astype(np.uint8), strip, strip.mean(axis=2))])
+            cell = CellBox(0, 0, 0, 0, w, h, False, False, line.rgb, lines=[line])
             dec, _ = _new_decoder(TableGrid([0, h], [0, w], 0, 1, 1, h, [[cell]]), None, full_search=False)
             decs.append(dec)
             r = dec.decode_line_rgb(strip)[0]
@@ -521,7 +539,8 @@ def _run_job_thread(job: ExtractionJob) -> None:
                     if line_log is not None:
                         line_log.extend(tbl_log)
                     dec_used, prof_name = decoders[cur_dec]
-                    col_headers = _detect_table_columns(grid, dec_used, content.image.rgb)
+                    # header names are read once at the end (layout step), after the document's glyphs are learned
+                    col_headers = [f"Col_{i + 1}" for i in range(grid.num_cols)]
                     elapsed = (time.perf_counter() - t_tbl0) * 1000.0
 
                     obs_map: Dict[Tuple[int, int], np.ndarray] = {}
@@ -565,6 +584,8 @@ def _run_job_thread(job: ExtractionJob) -> None:
         for tbl in job.tables:
             if tbl.grid is not None and tbl.page_rgb is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW:
                 _apply_layout(tbl)
+            if tbl.grid is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW and tbl.columns[:1] == ["Col_1"]:
+                tbl.columns = _detect_table_columns(tbl.grid, tbl.decoder, None)  # no header found by the layout
         if raster_pages and not job.cancel_event.is_set():
             job.message = "표 바깥 글자 읽는 중..."
             _read_page_text(job, raster_pages, [d for d, _ in decoders])
