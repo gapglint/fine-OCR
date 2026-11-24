@@ -641,7 +641,7 @@ async def api_extract(request: Request) -> JSONResponse:
         if os.path.exists(cand):
             bank_path = cand
 
-    temp_dir = tempfile.mkdtemp(prefix="fine_ocr_web_")
+    temp_dir = tempfile.mkdtemp(prefix=f"fine_ocr_web_{os.getpid()}_")  # pid: see remove_stale_temp_dirs
     file_path = os.path.join(temp_dir, filename)
     content_bytes = await upload.read()
     with open(file_path, "wb") as f:
@@ -958,8 +958,48 @@ app = Starlette(
 )
 
 
+def _pid_alive(pid: int) -> bool:
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+    k32.CloseHandle(h)
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+
+def remove_stale_temp_dirs() -> int:
+    """Uploaded file copies and decoder files (document glyphs) of an app run that was killed or crashed: its own
+    clean-up never ran. Folders carry the owner's pid; those whose owner is gone (or older unnamed ones) go."""
+    import re
+
+    n = 0
+    tmp = tempfile.gettempdir()
+    for name in os.listdir(tmp):
+        m = re.match(r"fine_ocr_(web|dec)_(?:(\d+)_)?", name)
+        if not m or not os.path.isdir(os.path.join(tmp, name)):
+            continue
+        pid = int(m.group(2)) if m.group(2) else None
+        if pid is not None and (pid == os.getpid() or _pid_alive(pid)):
+            continue
+        shutil.rmtree(os.path.join(tmp, name), ignore_errors=True)
+        n += 1
+    return n
+
+
 def main() -> None:
     import uvicorn
+
+    remove_stale_temp_dirs()
 
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "7860"))

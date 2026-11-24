@@ -67,7 +67,9 @@ def main() -> None:
     import uvicorn
     import webview
 
-    from .web import app
+    from .web import app, remove_stale_temp_dirs
+
+    remove_stale_temp_dirs()  # left by a run that was killed or crashed
 
     port = _free_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False))

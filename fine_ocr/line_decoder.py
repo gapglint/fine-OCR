@@ -1123,11 +1123,38 @@ _worker_decoders: Dict[str, "MultiFontDecoder"] = {}
 
 
 def _row_pool() -> Optional[ProcessPoolExecutor]:
-    global _pool
+    global _pool, _pool_dir
     if _pool is None and _POOL_WORKERS > 1 and os.environ.get("FINE_OCR_WORKERS") != "1":
-        _pool = ProcessPoolExecutor(_POOL_WORKERS)
+        if _pool_dir is None:
+            _pool_dir = tempfile.mkdtemp(prefix=f"fine_ocr_dec_{os.getpid()}_")  # pid: see web.remove_stale_temp_dirs
+            atexit.register(shutil.rmtree, _pool_dir, True)
+        _pool = ProcessPoolExecutor(_POOL_WORKERS, initializer=_watch_parent, initargs=(os.getpid(), _pool_dir))
         atexit.register(_pool.shutdown, cancel_futures=True)
     return _pool
+
+
+def _watch_parent(parent_pid: int, pool_dir: str) -> None:
+    """Worker start: when the app goes away without a clean exit (killed, crashed), its atexit cleanup never runs.
+    Then each worker removes the decoder files (document glyphs) and exits instead of lingering."""
+    import threading
+
+    def wait():
+        if os.name == "nt":
+            import ctypes
+
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x00100000, False, parent_pid)  # SYNCHRONIZE
+            if h:
+                k32.WaitForSingleObject(h, 0xFFFFFFFF)
+        else:
+            import time
+
+            while os.getppid() == parent_pid:
+                time.sleep(1.0)
+        shutil.rmtree(pool_dir, ignore_errors=True)
+        os._exit(0)
+
+    threading.Thread(target=wait, daemon=True).start()
 
 
 def _disable_pool() -> None:
@@ -1144,9 +1171,6 @@ def _decoder_file(dec: "MultiFontDecoder") -> str:
     global _pool_dir
     path = getattr(dec, "_pool_path", None)
     if path is None:
-        if _pool_dir is None:
-            _pool_dir = tempfile.mkdtemp(prefix="fine_ocr_dec_")
-            atexit.register(shutil.rmtree, _pool_dir, True)
         path = os.path.join(_pool_dir, f"{id(dec)}_{len(os.listdir(_pool_dir))}.pkl")
         with open(path, "wb") as f:
             pickle.dump(dec, f, protocol=pickle.HIGHEST_PROTOCOL)
