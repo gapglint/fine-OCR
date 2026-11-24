@@ -8,19 +8,6 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 
-STANDARD_COLUMNS = [
-    "Test Seq.",
-    "Test Name",
-    "Symbol",
-    "Test Conditions unless otherwise noted",
-    "Unit",
-    "+25 Min",
-    "+25 Max",
-    "+25 PAT Min",
-    "+25 PAT Max",
-    "Software Bin",
-]
-
 # Empirically measured Windows ClearType gamma transfer exponent for bg=128 vs bg=255
 GRAY_BG_GAMMA = 1.10
 
@@ -281,7 +268,7 @@ def _build_table_grid(rgb: np.ndarray, h_lines: List[int], v_lines: List[int], c
 
         # Re-detect vertical borders with updated [h_lines[0], h_lines[-1]]
         tbl_gray = gray[h_lines[0] : h_lines[-1] + 1, :]
-        v_idx = np.where((tbl_gray < 55).mean(axis=0) > 0.48)[0]
+        v_idx = _continuous_columns(tbl_gray < 55, np.where((tbl_gray < 55).mean(axis=0) > 0.48)[0])
         if len(v_idx) >= 2:
             v_lines = _cluster_indices(v_idx, max_gap=2)
 
@@ -387,7 +374,8 @@ def _detect_excel_colored_table(rgb: np.ndarray) -> Optional[TableGrid]:
     if len(h_lines) < 3:
         return None
     y0, y1 = h_lines[0], h_lines[-1]
-    v_lines = _cluster_indices(np.where(v_sig[y0 : y1 + 1, :].mean(axis=0) > 0.38)[0], max_gap=4)
+    v_cand = np.where(v_sig[y0 : y1 + 1, :].mean(axis=0) > 0.38)[0]
+    v_lines = _cluster_indices(_continuous_columns(v_sig[y0 : y1 + 1, :], v_cand), max_gap=4)
     if len(v_lines) < 3:
         return None
 
@@ -470,10 +458,25 @@ def detect_tables(rgb: np.ndarray) -> List[TableGrid]:
     max_h_gap = max((all_h[i + 1] - all_h[i] for i in range(len(all_h) - 1)), default=0)
     # If <= 3 black horizontal lines (or huge >140px gap with no black inner row borders, e.g. Excel screenshot P68),
     # try generalized Excel colored-gridline detector when it finds a much richer grid!
+    excel_tbl = None
     if len(all_h) <= 3 or (len(all_h) <= 6 and max_h_gap > 140):
         excel_tbl = _detect_excel_colored_table(rgb)
-        if excel_tbl is not None and excel_tbl.num_data_rows >= 4 and excel_tbl.num_cols >= 6:
+        if excel_tbl is None or excel_tbl.num_data_rows < 4 or excel_tbl.num_cols < 6:
+            excel_tbl = None
+    # A black-bordered table with tall rows (8-line cells) also trips the "big gap" test: use the Excel
+    # result only when the bordered path fails or finds fewer rows (it merged header + first row otherwise).
+    try:
+        tables = _detect_bordered_tables(rgb, gray, all_h)
+    except ValueError:
+        if excel_tbl is not None:
             return [excel_tbl]
+        raise
+    if excel_tbl is not None and excel_tbl.num_data_rows > max(t.num_data_rows for t in tables):
+        return [excel_tbl]
+    return tables
+
+
+def _detect_bordered_tables(rgb: np.ndarray, gray: np.ndarray, all_h: List[int]) -> List[TableGrid]:
     if len(all_h) < 3:
         dy = np.abs(np.diff(gray.astype(np.float32), axis=0))
         h_idx = np.where((dy > 18.0).mean(axis=1) > 0.55)[0]
@@ -515,6 +518,7 @@ def detect_tables(rgb: np.ndarray) -> List[TableGrid]:
         if len(v_idx) < 2:
             dx = np.abs(np.diff(tbl.astype(np.float32), axis=1))
             v_idx = np.where((dx > 18.0).mean(axis=0) > 0.48)[0]
+        v_idx = _continuous_columns(tbl < 55, v_idx)
         v_lines = _cluster_indices(v_idx, max_gap=2)
         if len(v_lines) < 2:
             continue
@@ -526,6 +530,19 @@ def detect_tables(rgb: np.ndarray) -> List[TableGrid]:
             return [excel_tbl]
         raise ValueError("Could not detect any valid table grid on page.")
     return tables
+
+
+def _continuous_columns(dark: np.ndarray, cols: np.ndarray, min_run: int = 60) -> np.ndarray:
+    """Keep columns whose longest continuous dark run is a real rule. Stacked text strokes (the '[' ']' of
+    '[Ax]' repeated on 8 lines) fill >48% of a column too, but break at every line gap (seen on a
+    test-spec page whose 10 columns were split into 14)."""
+    keep = []
+    for x in cols:
+        d = np.diff(np.concatenate([[0], dark[:, x].astype(np.int8), [0]]))
+        runs = np.where(d == -1)[0] - np.where(d == 1)[0]
+        if len(runs) and runs.max() >= min(min_run, dark.shape[0] // 2):
+            keep.append(x)
+    return np.array(keep, dtype=int)
 
 
 def _detect_small_tables(rgb: np.ndarray, gray: np.ndarray) -> List[TableGrid]:

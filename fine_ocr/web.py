@@ -267,6 +267,8 @@ def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
         if dec2 is None:
             continue
         tbl.decoder = dec2
+        if any(c.endswith("[?]") for c in tbl.columns):  # header names get the learned glyphs too
+            tbl.columns = _detect_table_columns(tbl.grid, dec2, None)
         job.message = f"검수 셀 재확인 중... ({i}/{len(pending)})"
         todo = {
             (ri, ci)

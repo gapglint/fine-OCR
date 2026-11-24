@@ -10,12 +10,7 @@ from typing import Any, Dict, List
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from .grid_detector import STANDARD_COLUMNS
-
-
 def _columns_for_width(num_cols: int) -> List[str]:
-    if num_cols == len(STANDARD_COLUMNS):
-        return list(STANDARD_COLUMNS)
     return [f"Col_{i+1}" for i in range(num_cols)]
 
 
@@ -52,7 +47,7 @@ def export_results(
 
     # 2. CSV (uses first table's column names if uniform, else generic padded)
     csv_path = os.path.join(out_dir, f"{prefix}.csv")
-    max_cols = max((len(r) for p in page_results for r in p["rows"]), default=len(STANDARD_COLUMNS))
+    max_cols = max((len(r) for p in page_results for r in p["rows"]), default=1)
     col_names = (
         _columns_for_page(page_results[0])
         if page_results and len(_columns_for_page(page_results[0])) == max_cols

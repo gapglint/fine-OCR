@@ -90,34 +90,20 @@ def cmd_calibrate(args: argparse.Namespace) -> None:
 
 
 def _detect_table_columns(grid, decoder: MultiFontDecoder, rgb) -> List[str]:
-    """Detect actual column header labels from header rows (distinguishing '+25 PAT' vs '-40 +125', P02 headers, etc.)."""
-    from .grid_detector import STANDARD_COLUMNS
-
-    if grid.num_cols == 10 and grid.header_rows:
-        # Check whether columns 8-9 header is '-40 +125' (light gray bg ~229) vs '+25 PAT' (dark gray bg ~128)
-        hdr_cell = grid.header_rows[0][7]
-        # Sample middle band of header cell (where '+25 PAT' or '-40 +125' sits)
-        ch, cw, _ = hdr_cell.rgb.shape
-        mid_band = hdr_cell.rgb[ch // 3 : (2 * ch) // 3, 2:-2, :].mean(axis=2)
-        if float(mid_band.mean()) > 195.0:
-            cols = list(STANDARD_COLUMNS)
-            cols[7] = "-40 +125 Min"
-            cols[8] = "-40 +125 Max"
-            return cols
-        return list(STANDARD_COLUMNS)
-
+    """Column names = the header row's verified text lines (never guessed from another document's layout).
+    Lines that fail verification - often a spanning header sliced by the column lines - are left out and
+    the name is marked '[?]', like a review cell."""
     if grid.header_rows:
         hdr_texts: List[str] = []
         for cell in grid.header_rows[0]:
-            if cell.lines:
-                parts = []
-                for st in cell.lines:
-                    res, _ = decoder.decode_line_rgb(st.ink_rgb)
-                    if res.text:
-                        parts.append(res.text)
-                hdr_texts.append(" ".join(parts) if parts else f"Col_{cell.col_idx + 1}")
-            else:
-                hdr_texts.append(f"Col_{cell.col_idx + 1}")
+            results = [r for r in (decoder.decode_line_rgb(st.ink_rgb)[0] for st in cell.lines) if r.text]
+            # drop rule fragments ('__', '---') a multi-level header leaves inside its cells
+            results = [r for r in results if r.text.strip("_-–— ")]
+            ok = [r.text for r in results if r.verified]
+            # some lines verified: keep only those (a spanning header sliced by column lines reads as junk);
+            # none verified: show what was read, marked, rather than lose it
+            text = " ".join(ok or [r.text for r in results]) or f"Col_{cell.col_idx + 1}"
+            hdr_texts.append(text if results and len(ok) == len(results) else f"{text} [?]")
         if any(not h.startswith("Col_") for h in hdr_texts):
             return hdr_texts
 
