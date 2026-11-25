@@ -411,6 +411,10 @@ def _read_page_text(job: ExtractionJob, raster_pages: Dict[int, np.ndarray], dec
             job.page_blocks[pn] = []
 
 
+BROWSER_CHECK_SHARE = 0.1  # tables with at least this share of review cells get the browser re-draw check
+BROWSER_CHECK_JOB_SHARE = 0.15  # ...in documents with at least this share (Edge captures: 20-75%)
+
+
 def _browser_cell(text: str) -> bool:
     return bool(text.strip()) and "\n" not in text and "[?]" not in text and len(text) <= 60
 
@@ -423,10 +427,15 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
     browser = browser_check.find_browser()
     if browser is None:
         return
+    raster = [t for t in job.tables if t.grid is not None]
+    if sum(t.audit_count() for t in raster) < BROWSER_CHECK_JOB_SHARE * max(1, sum(t.cell_count() for t in raster)):
+        return  # the GDI fonts already fit this document (3-6% review): a browser start (~8 s) would fit nothing
     plan = []  # (table, font key, review cells)
     groups: Dict[tuple, tuple] = {}
     for tbl in job.tables:
-        if tbl.grid is None or tbl.decoder is None or tbl.font_fit < NO_FONT_BELOW or not tbl.audit_count():
+        if tbl.grid is None or tbl.decoder is None or tbl.font_fit < NO_FONT_BELOW:
+            continue
+        if tbl.audit_count() < BROWSER_CHECK_SHARE * max(1, tbl.cell_count()):
             continue
         cand = [(ri, ci) for ri, row in enumerate(tbl.rows) for ci, t in enumerate(row) if _browser_cell(t)]
         todo = [rc for rc in cand if not tbl.verified[rc[0]][rc[1]]]

@@ -7,10 +7,8 @@ a local page, no network) at all 64 sub-pixel start positions. The reading is ac
   - no look-alike reading (one character swapped within a CONFUSABLE group) reproduces them too.
 A look-alike that matches alone replaces the reading. A capture from another renderer, PC setting, zoom or font
 version matches nothing and stays in review."""
-import atexit
 import html
 import os
-import threading
 import shutil
 import subprocess
 import tempfile
@@ -27,6 +25,7 @@ INK = 60  # |pixel - background| summed over RGB: ink, as in the web cell crops
 SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)  # Windows display scaling
 MAX_PAGE_PX = 7000  # screenshot height limit per launch (device px)
 MAX_PAGE_AREA = 24e6  # and pixel count
+LAUNCH_TIMEOUT_S = 60
 CONFUSABLE = [
     "Il1|i!j", "O0oDQ", "S5s", "B83", "Z2z", "G6C", "gq9", "uvμ", "nh", "ceo", ".,·", "-–—−_~",
     "'’`‘", "\"“”", ":;", "x×X", "°ºo", "([{", ")]}", "/\\|", "rt", "fr", "EF", "PR", "MN", "VW",
@@ -64,17 +63,6 @@ def look_alikes(text: str) -> List[str]:
     return list(dict.fromkeys(text[:i] + alt + text[i + 1 :] for i, ch in enumerate(text) for alt in _SWAPS.get(ch, "")))
 
 
-_profiles: Optional[str] = None  # one browser profile per worker thread, kept for the life of the process
-
-
-def _profile_dir() -> str:
-    global _profiles
-    if _profiles is None:
-        _profiles = tempfile.mkdtemp(prefix=f"fine_ocr_web_{os.getpid()}_edge_")
-        atexit.register(shutil.rmtree, _profiles, True)
-    return os.path.join(_profiles, f"profile_{threading.get_ident()}")
-
-
 def _width_css(text: str, px: float) -> int:
     return int(sum(px * (1.05 if ord(c) >= 0x1100 else 0.75) for c in text)) + 16
 
@@ -97,13 +85,21 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
     with open(hp, "w", encoding="utf-8") as f:
         f.write('<!doctype html><meta charset="utf-8"><body style="margin:0;background:#fff">' + "".join(parts) + "</body>")
     out = os.path.join(work, f"{tag}.png")
-    subprocess.run(
+    # window at least 400 x 300: headless Edge never paints a ~30 px tall one (hangs)
+    proc = subprocess.Popen(
         [browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check",
          "--disable-extensions", "--disable-sync", "--disable-background-networking", "--mute-audio",
-         f"--force-device-scale-factor={scale}", f"--user-data-dir={_profile_dir()}",
-         f"--screenshot={out}", f"--window-size={len(phases) * cw},{len(items) * rh}", "file:///" + hp.replace("\\", "/")],
-        capture_output=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+         f"--force-device-scale-factor={scale}", f"--user-data-dir={os.path.join(work, 'profile_' + tag)}",
+         f"--screenshot={out}", f"--window-size={max(400, len(phases) * cw)},{max(300, len(items) * rh)}", "file:///" + hp.replace("\\", "/")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    try:
+        proc.wait(timeout=LAUNCH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:  # a hung browser: end it with its child processes; these items match nothing
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if not os.path.exists(out):
+        return [[np.zeros((1, 1, 3), np.int16)] * len(phases) for _ in items]
     img = np.asarray(Image.open(out).convert("RGB")).astype(np.int16)
     return [
         [img[int(np.ceil(i * rh * scale)) : int((i + 1) * rh * scale), int(np.ceil(j * cw * scale)) : int((j + 1) * cw * scale)]
@@ -116,7 +112,7 @@ def render_all(browser: str, items: Sequence[Item], phases: Sequence[int]) -> Li
     """[item][phase] crops. Items are grouped by device scale and split into launches run in parallel."""
     if not items:
         return []
-    work = tempfile.mkdtemp(dir=os.path.dirname(_profile_dir()))
+    work = tempfile.mkdtemp(prefix=f"fine_ocr_web_{os.getpid()}_edge_")  # pid: see web.remove_stale_temp_dirs
     try:
         jobs = []
         for scale in sorted({f[3] for _, f, _ in items}):
@@ -223,9 +219,7 @@ def _prepare(crop: np.ndarray, text: str):
     return (crop, bg, text) if ok else None  # needs dark ink: the drawings use black text
 
 
-def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.ndarray, str]]]]) -> Dict[tuple, List[Font]]:
-    """groups: key -> (candidate fonts, up to 4 calibration cells). Per key, the (at most two) browser sizes / scales
-    that reproduce the most calibration cells; [] when none does. All keys share the same browser launches."""
+def _fit_hits(browser: str, groups) -> Dict[tuple, Dict[Font, int]]:
     prepared, pairs, owner = [], [], []
     for key, (fonts, cells) in groups.items():
         for crop, text in cells:
@@ -238,7 +232,23 @@ def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
     for n in _matches(browser, pairs, prepared):
         f = pairs[n][1][1]
         hits[owner[n]][f] = hits[owner[n]].get(f, 0) + 1
-    return {k: sorted(h, key=lambda f: -h[f])[:2] for k, h in hits.items()}
+    return hits
+
+
+def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.ndarray, str]]]]) -> Dict[tuple, List[Font]]:
+    """groups: key -> (candidate fonts, up to 4 calibration cells, best first). Per key, the (at most two) browser
+    sizes / scales that reproduce the most calibration cells; [] when none does. The first cell alone is tried
+    first: a GDI capture is dropped after one round. All keys share the same browser launches."""
+    first = _fit_hits(browser, {k: (f, c[:1]) for k, (f, c) in groups.items()})
+    rest = {k: (list(first[k]), c[1:]) for k, (f, c) in groups.items() if first[k] and len(c) > 1}
+    more = _fit_hits(browser, rest) if rest else {}
+    out = {}
+    for k in groups:
+        h = dict(first[k])
+        for f, n in more.get(k, {}).items():
+            h[f] = h.get(f, 0) + n
+        out[k] = sorted(h, key=lambda f: -h[f])[:2]
+    return out
 
 
 def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> List[Optional[Tuple[str, float]]]:
