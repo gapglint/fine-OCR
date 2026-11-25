@@ -471,10 +471,97 @@ def detect_tables(rgb: np.ndarray) -> List[TableGrid]:
     except ValueError:
         if excel_tbl is not None:
             return [excel_tbl]
+        loose = _detect_borderless_table(rgb)  # only on pages without any ruled table
+        if loose is not None:
+            return [loose]
         raise
     if excel_tbl is not None and excel_tbl.num_data_rows > max(t.num_data_rows for t in tables):
         return [excel_tbl]
     return tables
+
+
+BORDERLESS_MIN_ROWS = 3
+BORDERLESS_MIN_COLS = 3
+BORDERLESS_FILL = 0.6  # each row has text in at least this share of the columns, each column in this share of rows
+
+
+def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
+    """A table without rules (idea from img2table, MIT: columns from whitespace that persists down the rows,
+    rows from text lines). The longest run of consecutive text lines that share at least 2 interior blank bands
+    (each wider than one line height) becomes the grid; cell text is still proven pixel by pixel like any other.
+    shortcut: a wrapped cell becomes two rows and a column must be blank top to bottom; upgrade for wrapped text."""
+    gray = rgb.mean(axis=2)
+    bg = float(np.median(gray))
+    if bg < 200:
+        return None  # dark or coloured page: the ink threshold below assumes dark text on a light background
+    ink = gray < bg - 60
+    rows_ink = ink.any(axis=1)
+    lines = []  # (y0, y1) text lines
+    y = 0
+    H, W = ink.shape
+    while y < H:
+        if rows_ink[y]:
+            y1 = y
+            while y1 < H and rows_ink[y1]:
+                y1 += 1
+            if y1 - y >= 5:
+                lines.append((y, y1))
+            y = y1
+        else:
+            y += 1
+    if len(lines) < BORDERLESS_MIN_ROWS:
+        return None
+    lh = float(np.median([b - a for a, b in lines]))
+    gap_min = max(8, int(round(lh * 1.0)))
+
+    def gaps(blank: np.ndarray) -> List[Tuple[int, int]]:
+        """Interior blank runs at least gap_min wide (between the leftmost and rightmost ink)."""
+        cols = np.where(~blank)[0]
+        if len(cols) == 0:
+            return []
+        out, x, x_end = [], cols[0], cols[-1]
+        while x < x_end:
+            if blank[x]:
+                x1 = x
+                while x1 < x_end and blank[x1]:
+                    x1 += 1
+                if x1 - x >= gap_min:
+                    out.append((x, x1))
+                x = x1
+            else:
+                x += 1
+        return out
+
+    line_blank = [~ink[a:b].any(axis=0) for a, b in lines]
+    best = None
+    for i in range(len(lines)):
+        blank = line_blank[i].copy()
+        j = i
+        while j + 1 < len(lines) and lines[j + 1][0] - lines[j][1] < 2.5 * lh:
+            nb = blank & line_blank[j + 1]
+            if len(gaps(nb)) < BORDERLESS_MIN_COLS - 1:
+                break
+            blank, j = nb, j + 1
+        g = gaps(blank)
+        n = j - i + 1
+        if n >= BORDERLESS_MIN_ROWS and len(g) >= BORDERLESS_MIN_COLS - 1 and (best is None or n > best[1] - best[0]):
+            best = (i, j + 1, g)
+    if best is None:
+        return None
+    i0, i1, g = best
+    xs = [x for a, b in lines[i0:i1] for x in np.where(ink[a:b].any(axis=0))[0][[0, -1]]]
+    left, right = max(0, min(xs) - 6), min(W - 1, max(xs) + 6)
+    v_lines = [left] + [(a + b) // 2 for a, b in g] + [right]
+    sel = lines[i0:i1]
+    h_lines = [max(0, sel[0][0] - max(3, int(lh * 0.4)))]
+    h_lines += [(sel[k][1] + sel[k + 1][0]) // 2 for k in range(len(sel) - 1)]
+    h_lines.append(min(H - 1, sel[-1][1] + max(3, int(lh * 0.4))))
+    # a real table: text in most cells of each row and of each column (prose with aligned gaps fails this)
+    filled = np.array([[ink[h_lines[r] + 1 : h_lines[r + 1], v_lines[c] + 1 : v_lines[c + 1]].any()
+                        for c in range(len(v_lines) - 1)] for r in range(len(h_lines) - 1)])
+    if (filled.mean(axis=1) < BORDERLESS_FILL).any() or (filled.mean(axis=0) < BORDERLESS_FILL).any():
+        return None
+    return _build_table_grid(rgb, h_lines, v_lines, check_clipped=False)
 
 
 def _detect_bordered_tables(rgb: np.ndarray, gray: np.ndarray, all_h: List[int]) -> List[TableGrid]:

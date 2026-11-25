@@ -23,7 +23,7 @@ PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. 글자�
 | 이 PC 에 없는 폰트로 된 화면 | 맞는 폰트 없음 → 전부 검수. 폰트 파일을 **폰트 폴더**에 넣으면 인식 |
 | 스캔본 · 사진 · 기울어진 문서 · 손글씨 | 지원 안 함 (전부 검수) |
 | 테두리 있는 표의 병합 셀 · 여러 단 머리글 | 원본 구조 그대로 복구 (Excel · Word) |
-| 테두리 없는 표 | 지원 안 함 |
+| 테두리 없는 표 (화면 캡처) | 열 사이 빈 공간이 위아래로 이어지는 3열 · 3행 이상 표를 찾음 (선 있는 표가 없는 페이지만). 줄바꿈된 셀은 두 행으로 나뉨 |
 
 - 검수 필요 셀은 틀렸다는 뜻이 아니라 "픽셀로 증명하지 못했다" 는 뜻
 - 모든 시험에서 틀린 값이 "검증 완료" 로 통과한 경우 0건 (내부 PDF 2,340셀, 공개 PDF 5종, 화면 캡처)
@@ -77,7 +77,7 @@ python -m fine_ocr.cli extract "문서.pdf" --out output --prefix result
 
 빌드: `pip install pyinstaller` + [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) 후 `powershell -File tools\build_exe.ps1` → `dist\` 에 setup.exe 와 zip
 
-테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`, `test_browser_check.py` (Edge 필요), `python -m fine_ocr.browser_check`
+테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`, `test_browser_check.py` (Edge 필요), `test_borderless_table.py`, `python -m fine_ocr.browser_check`
 
 한글 표 판별 모델 다시 만들기: `python tools\train_hangul_runs.py --final` (설치된 폰트로 글자를 그려 학습, 약 3분)
 
