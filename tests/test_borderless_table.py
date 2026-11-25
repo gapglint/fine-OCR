@@ -1,5 +1,6 @@
 """Tables without rules (GDI ClearType screenshots): found from aligned whitespace, cells proven as usual.
 Prose and a two-column page must not become a table. Windows only (GDI rendering)."""
+import json
 import os
 import sys
 import tempfile
@@ -60,6 +61,7 @@ def main():
     shape = (g.header_row_count + g.num_data_rows, g.num_cols)
     print("table shape", shape)
     ok &= shape == (5, 5)
+    json.dumps([g.h_lines, g.v_lines, [[(c.x0, c.y0, c.x1, c.y1) for c in r] for r in g.rows]])  # sent to the UI
     d = tempfile.mkdtemp()
     p = os.path.join(d, "t.png")
     Image.fromarray(img).save(p)

@@ -561,7 +561,8 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
                         for c in range(len(v_lines) - 1)] for r in range(len(h_lines) - 1)])
     if (filled.mean(axis=1) < BORDERLESS_FILL).any() or (filled.mean(axis=0) < BORDERLESS_FILL).any():
         return None
-    return _build_table_grid(rgb, h_lines, v_lines, check_clipped=False)
+    # plain ints: cell boxes go to the browser as JSON
+    return _build_table_grid(rgb, [int(v) for v in h_lines], [int(v) for v in v_lines], check_clipped=False)
 
 
 def _detect_bordered_tables(rgb: np.ndarray, gray: np.ndarray, all_h: List[int]) -> List[TableGrid]:
