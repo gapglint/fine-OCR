@@ -162,8 +162,13 @@ def estimate_font_heights_and_script(strips: List[TextLineStrip]) -> Tuple[List[
         if len(ry) < 5:
             continue
         h_act = int(ry[-1] - ry[0] + 1)
-        if 7 <= h_act <= 40:
-            cap_heights.append(h_act)
+        # top to baseline: descender rows (p, g, y) carry far less ink than the body above them. A long line
+        # of text has descenders in nearly every strip and read as 19 px for a 15 px font ('H' height is the target)
+        rows = (ink > 0.30).sum(axis=1)
+        body = np.where(rows >= 0.35 * rows.max())[0]
+        h_cap = int(body[-1] - ry[0] + 1)
+        if 7 <= h_cap <= 40:
+            cap_heights.append(h_cap)
 
         col_has = (ink > 0.14).any(axis=0)
         x = 0

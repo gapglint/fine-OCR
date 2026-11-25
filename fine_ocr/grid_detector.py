@@ -521,7 +521,7 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
         return None
     lh = float(np.median([b - a for a, b in lines]))
     gap_min = max(8, int(round(lh * 1.0)))
-    r_clear = max(2, int(gap_min * 0.3))  # a word space is ~0.3 line height: clear at a gap means wider than that
+    narrow_min = max(3, round(0.25 * lh))  # narrower than this at a column gap: the text runs across it
 
     def gaps(blank: np.ndarray) -> List[Tuple[int, int]]:
         """Interior blank runs at least gap_min wide (between the leftmost and rightmost ink)."""
@@ -543,8 +543,23 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
 
     line_blank = [~ink[a:b].any(axis=0) for a, b in lines]
 
-    def clear_at(k: int, x: int) -> bool:
-        return bool(line_blank[k][max(0, x - r_clear) : x + r_clear + 1].all())
+    def longest(k: int, a: int, b: int) -> int:
+        """Widest blank run of line k inside [a, b)."""
+        d = np.diff(np.concatenate([[0], line_blank[k][a:b].astype(np.int8), [0]]))
+        return int((np.where(d == -1)[0] - np.where(d == 1)[0]).max(initial=0))
+
+    def run_at(k: int, x: int) -> int:
+        """Width of line k's blank run through x (0 on ink)."""
+        lb = line_blank[k]
+        if not lb[x]:
+            return 0
+        a = x
+        while a > 0 and lb[a - 1]:
+            a -= 1
+        b = x
+        while b + 1 < len(lb) and lb[b + 1]:
+            b += 1
+        return b - a + 1
 
     def best_run(min_cols: int, min_rows: int):
         best = None
@@ -558,9 +573,15 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
                 nb = blank & line_blank[k]
                 cur = gaps(blank)
                 ng = len(gaps(nb))
-                if j > i and ng < len(cur):  # gaps settled over 2+ lines: this line runs across one of them
-                    clear = sum(clear_at(k, (a + b) // 2) for a, b in cur)
-                    if 2 * clear >= len(cur) and spill + len(pending) < max(1, int(BORDERLESS_SPILL_SHARE * (k - i + 1))):
+                if j > i and ng < len(cur):  # gaps settled over 2+ lines: this line narrows or crosses one of them
+                    w = [longest(k, a, b) for a, b in cur]
+                    if min(w) >= narrow_min:  # only narrower (Excel AutoFit): the line belongs, the gaps stay
+                        j = k
+                        spill += len(pending)
+                        pending = []
+                        continue
+                    if (2 * sum(v >= narrow_min for v in w) >= len(cur)
+                            and spill + len(pending) < max(1, int(BORDERLESS_SPILL_SHARE * (k - i + 1)))):
                         pending.append(k)
                         continue
                 if ng < min_cols - 1:
@@ -584,14 +605,43 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
     i0, i1, g = best
     if two_col and len(g) != 1:
         return None
-    seps = [(a + b) // 2 for a, b in g]
     ks = list(range(i0, i1))
+
+    def place(a: int, b: int) -> int:
+        """The separator inside a gap: middle of the widest stretch blank in the most lines (a longest cell may
+        reach into the gap the other lines leave)."""
+        cnt = np.sum([line_blank[k][a:b] for k in ks], axis=0)
+        d = np.diff(np.concatenate([[0], (cnt == cnt.max()).astype(np.int8), [0]]))
+        st, en = np.where(d == 1)[0], np.where(d == -1)[0]
+        t = int(np.argmax(en - st))
+        return int(a + (st[t] + en[t] - 1) // 2)
+
+    seps = [place(a, b) for a, b in g]
     sel = [lines[k] for k in ks]
     xs = [x for a, b in sel for x in np.where(ink[a:b].any(axis=0))[0][[0, -1]]]
     left, right = max(0, min(xs) - 6), min(W - 1, max(xs) + 6)
+    # a blank band narrower than a column gap at the same x in every line, with text on both sides in 2+ lines:
+    # from 0.75 line height it is a column gap (Excel AutoFit columns). Narrower, aligned word spaces
+    # ('전원 전압' / '대기 전류') look the same: split there and send every cell whose column depends on it to review.
+    edges_x = [left] + seps + [right]
+    # measured: word spaces <= 0.55 line height (Malgun 7 px at 13), Excel AutoFit gaps >= 0.9 (15 px at 16)
+    sure_gap = 0.75 * lh
+    narrow, sure = [], []
+    for c in range(len(edges_x) - 1):
+        x0, x1 = edges_x[c] + 1, edges_x[c + 1]
+        band = np.stack([line_blank[k][x0:x1] for k in ks]).all(axis=0)
+        d = np.diff(np.concatenate([[0], band.astype(np.int8), [0]]))
+        for a, b in zip(np.where(d == 1)[0], np.where(d == -1)[0]):
+            if b - a >= max(3, 0.25 * lh) and sum(
+                    (~line_blank[k][x0 : x0 + a]).any() and (~line_blank[k][x0 + b : x1]).any() for k in ks) >= 2:
+                (sure if b - a >= sure_gap else narrow).append(int(x0 + (a + b) // 2))
+    wide = set(seps) | set(sure)
+    seps = sorted(seps + sure + narrow)
     v_lines = [left] + seps + [right]
     ncols = len(v_lines) - 1
-    crossed = [{s for s, x in enumerate(seps) if not clear_at(k, x)} for k in ks]
+    unsure_from = min((seps.index(x) for x in narrow), default=ncols)  # columns from here on may be shifted
+    crossed = [{s for s, x in enumerate(seps) if x in wide and run_at(k, x) < narrow_min} for k in ks]
+    narrow_at = [{s for s, x in enumerate(seps) if x in wide and narrow_min <= run_at(k, x) < sure_gap} for k in ks]
     occ = [{c for c in range(ncols) if ink[a:b, v_lines[c] + 1 : v_lines[c + 1]].any()} for a, b in sel]
 
     if two_col:  # two-column prose or a bullet list also leaves one blank band down the lines
@@ -609,8 +659,10 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
                 words.append(1 + int((runs >= max(3, round(0.25 * lh))).sum()))
             if not widths:
                 return None
-            if np.median(words) >= 4 and np.mean(np.array(widths) >= 0.8 * max(widths)) >= 0.6:
-                return None  # a prose column
+            # a prose first column: two-column prose. A prose second column is a key / long value table (a sidebar
+            # with as many items as body lines would pass too; the text is still proven, only the layout differs)
+            if c == 0 and np.median(words) >= 4 and np.mean(np.array(widths) >= 0.8 * max(widths)) >= 0.6:
+                return None
             if c == 0 and np.median(widths) < 1.5 * lh:
                 return None  # bullets or numbers in front of text
 
@@ -625,7 +677,10 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
     groups: List[List[int]] = [[0]]
     for t in range(1, len(sel)):
         used = set().union(*(occ[u] for u in groups[-1]))
-        if (thr is not None and spacing[t - 1] < thr and occ[t] and len(occ[t]) <= max(1, ncols // 2)
+        # no spacing evidence (rows set at line pitch): a line shaped like a continuation still joins (in review),
+        # except in two columns, where a sidebar beside body text has the same shape
+        tight = spacing[t - 1] < thr if thr is not None else ncols >= 3
+        if (tight and occ[t] and len(occ[t]) <= max(1, ncols // 2)
                 and occ[t] <= used and not crossed[t] and not any(crossed[u] for u in groups[-1])):
             groups[-1].append(t)
         else:
@@ -650,6 +705,11 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
         ri = data_row_at.get(h_lines[r])
         if ri is None:
             continue
+        for c in range(unsure_from, ncols):  # empty ones too: an empty cell may stand where a shifted one belongs
+            grid.review[(ri, c)] = "narrow_column_gap"
+        for t in grp:  # this line is split at a gap narrower than a column gap: maybe a word space
+            for sp in narrow_at[t]:
+                grid.review[(ri, sp)] = grid.review[(ri, sp + 1)] = "narrow_column_gap"
         # joined wrapped lines: the text is proven, that they belong to one cell (not a row of their own) is not
         for c in set().union(*(occ[u] for u in grp[1:])):
             grid.review[(ri, c)] = "wrapped_cell_joined"

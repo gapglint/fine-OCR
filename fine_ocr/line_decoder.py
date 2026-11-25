@@ -745,7 +745,8 @@ class LineDecoder:
         if hint_y_off is not None and abs(hint_y_off - est_y0) <= 3:
             fast_cands = [hint_y_off, hint_y_off - 1, hint_y_off + 1]
         else:
-            fast_cands = [est_y0, est_y0 + 1, est_y0 - 1, est_y0 + 3, est_y0 + 4]
+            # the lowest ink is the baseline, or a descender 2-4 px below it (p, g, y: 'Package')
+            fast_cands = [est_y0, est_y0 + 1, est_y0 - 1, est_y0 + 2, est_y0 + 3, est_y0 + 4]
 
         best = self._decode_trimmed_rgb(sub, fast_cands)
 

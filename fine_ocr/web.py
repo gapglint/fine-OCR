@@ -411,7 +411,7 @@ def _read_page_text(job: ExtractionJob, raster_pages: Dict[int, np.ndarray], dec
             job.page_blocks[pn] = []
 
 
-BROWSER_CHECK_JOB_SHARE = 0.15  # documents with at least this share of review cells get the browser re-draw check (Edge captures: 20-75%)
+GDI_EXACT_MAE = 0.01
 
 
 def _browser_cell(text: str) -> bool:
@@ -429,8 +429,10 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
     if browser is None:
         return
     raster = [t for t in job.tables if t.grid is not None]
-    if sum(t.audit_count() for t in raster) < BROWSER_CHECK_JOB_SHARE * max(1, sum(t.cell_count() for t in raster)):
-        return  # the GDI fonts already fit this document (3-6% review): a browser start (~8 s) would fit nothing
+    if not raster:
+        return
+    # every document with raster tables, even when the GDI fonts seem to fit (~8 s on a GDI document): an Edge capture
+    # with few review cells can still hold GDI-verified I/l swaps (Segoe UI 'IQ' read 'lQ'), only the re-draw catches them
     plan = []  # (table, font key, review cells)
     groups: Dict[tuple, tuple] = {}
     for tbl in job.tables:
@@ -468,7 +470,9 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
         if r is None or tbl.rows[ri][ci] != text or tbl.verified[ri][ci] != was_ok:
             continue  # not checkable, or the user changed / confirmed the cell meanwhile
         if r is False:
-            if was_ok:  # the GDI match was only close: a wrong reading can pass it on browser text
+            # the GDI match was only close (Edge text: worst glyph MAE 0.04-0.11): a wrong reading can pass it.
+            # A pixel-exact GDI match (GDI captures: <= 0.002) is its own proof and stays.
+            if was_ok and tbl.worst_char_mae[ri][ci] > GDI_EXACT_MAE:
                 tbl.verified[ri][ci] = False
                 tbl.reasons[ri][ci] = ["browser_redraw_mismatch"]
             continue
@@ -661,9 +665,8 @@ def _run_job_thread(job: ExtractionJob) -> None:
         _recheck_with_browser(job)
         for tbl in job.tables:
             for (ri, ci), why in (tbl.grid.review.items() if tbl.grid is not None else ()):
-                if tbl.rows[ri][ci]:  # the text is proven, where it belongs is not
-                    tbl.verified[ri][ci] = False
-                    tbl.reasons[ri][ci] = sorted(set(tbl.reasons[ri][ci]) | {why})
+                tbl.verified[ri][ci] = False  # the text may be proven, where it belongs is not
+                tbl.reasons[ri][ci] = sorted(set(tbl.reasons[ri][ci]) | {why})
             if tbl.grid is not None and tbl.page_rgb is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW:
                 _apply_layout(tbl)
             if tbl.grid is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW and tbl.columns[:1] == ["Col_1"]:
