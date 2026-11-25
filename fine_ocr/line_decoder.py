@@ -7,9 +7,11 @@ import os
 import pickle
 import shutil
 import tempfile
+import threading
 import weakref
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -1043,20 +1045,19 @@ class MultiFontDecoder:
         rows = list(enumerate(grid.rows))
         if only_cells is not None:
             rows = [(ri, r) for ri, r in rows if any((ri, ci) in only_cells for ci in range(len(r)))]
-        pool = _row_pool() if len(rows) >= POOL_MIN_ROWS else None
-        if pool is None:
+        with _pool_use(len(rows) >= POOL_MIN_ROWS) as pool:
+            done = None
+            if pool is not None:
+                path = _decoder_file(self)
+                n = max(1, -(-len(rows) // (3 * _POOL_WORKERS)))  # ~3 chunks per worker evens out slow rows
+                try:
+                    futs = [pool.submit(_decode_rows_worker, path, rows[i : i + n], keep_audit_canvases,
+                                        line_log is not None, only_cells) for i in range(0, len(rows), n)]
+                    done = dict(item for f in futs for item in f.result())
+                except BrokenProcessPool:  # workers could not start (e.g. a script without a __main__ guard)
+                    _disable_pool()
+        if done is None:
             done = {ri: self._decode_row(ri, row, keep_audit_canvases, line_log is not None, only_cells) for ri, row in rows}
-        else:
-            path = _decoder_file(self)
-            n = max(1, -(-len(rows) // (3 * _POOL_WORKERS)))  # ~3 chunks per worker evens out slow rows
-            try:
-                futs = [pool.submit(_decode_rows_worker, path, rows[i : i + n], keep_audit_canvases,
-                                    line_log is not None, only_cells) for i in range(0, len(rows), n)]
-                done = dict(item for f in futs for item in f.result())
-            except BrokenProcessPool:  # workers could not start (e.g. a script without a __main__ guard)
-                _disable_pool()
-                done = {ri: self._decode_row(ri, row, keep_audit_canvases, line_log is not None, only_cells)
-                        for ri, row in rows}
         out = [done.get(ri) or self._skipped_row(row) for ri, row in enumerate(grid.rows)]
         if line_log is not None:
             for _, _, log in out:
@@ -1065,15 +1066,15 @@ class MultiFontDecoder:
 
     def decode_lines(self, strips: List[np.ndarray]) -> List[DecodeResult]:
         """decode_line_rgb of each strip (no baseline hint), spread over the worker processes: same results."""
-        pool = _row_pool() if len(strips) >= POOL_MIN_ROWS else None
-        if pool is not None:
-            path = _decoder_file(self)
-            n = max(1, -(-len(strips) // (3 * _POOL_WORKERS)))
-            try:
-                futs = [pool.submit(_decode_lines_worker, path, strips[i : i + n]) for i in range(0, len(strips), n)]
-                return [r for f in futs for r in f.result()]
-            except BrokenProcessPool:
-                _disable_pool()
+        with _pool_use(len(strips) >= POOL_MIN_ROWS) as pool:
+            if pool is not None:
+                path = _decoder_file(self)
+                n = max(1, -(-len(strips) // (3 * _POOL_WORKERS)))
+                try:
+                    futs = [pool.submit(_decode_lines_worker, path, strips[i : i + n]) for i in range(0, len(strips), n)]
+                    return [r for f in futs for r in f.result()]
+                except BrokenProcessPool:
+                    _disable_pool()
         return [self.decode_line_rgb(st)[0] for st in strips]
 
     @staticmethod
@@ -1144,6 +1145,46 @@ def _row_pool() -> Optional[ProcessPoolExecutor]:
         _pool = ProcessPoolExecutor(_POOL_WORKERS, initializer=_watch_parent, initargs=(os.getpid(), _pool_dir))
         atexit.register(_pool.shutdown, cancel_futures=True)
     return _pool
+
+
+POOL_IDLE_S = 120.0  # unused this long, the workers end (memory back); the next table starts them again (~1 s)
+_pool_lock = threading.Lock()
+_pool_busy = 0
+_pool_timer: Optional[threading.Timer] = None
+
+
+@contextmanager
+def _pool_use(wanted: bool = True):
+    """The worker pool for one batch, or None (decode in this process). Not shut down while any batch uses it."""
+    global _pool_busy, _pool_timer
+    pool = None
+    if wanted:
+        with _pool_lock:
+            pool = _row_pool()
+            if pool is not None:
+                _pool_busy += 1
+                if _pool_timer is not None:
+                    _pool_timer.cancel()
+                    _pool_timer = None
+    try:
+        yield pool
+    finally:
+        if pool is not None:
+            with _pool_lock:
+                _pool_busy -= 1
+                if _pool_busy == 0 and _pool is not None:
+                    _pool_timer = threading.Timer(POOL_IDLE_S, _idle_shutdown)
+                    _pool_timer.daemon = True
+                    _pool_timer.start()
+
+
+def _idle_shutdown() -> None:
+    global _pool, _pool_timer
+    with _pool_lock:
+        _pool_timer = None
+        if _pool_busy == 0 and _pool is not None:
+            _pool.shutdown(wait=False, cancel_futures=True)  # decoder files stay: a new pool reads them again
+            _pool = None
 
 
 def _watch_parent(parent_pid: int, pool_dir: str) -> None:

@@ -1,0 +1,274 @@
+"""Second check for screen captures of Chromium-drawn text (Edge, Chrome and apps built on them).
+
+GDI templates cannot reproduce Chromium's text rasteriser (glyphs at 1/64 px layout positions, its own gamma), so such
+captures mostly go to review. Here a review cell's reading is drawn again by the Edge installed on this PC (headless,
+a local page, no network) at all 64 sub-pixel start positions. The reading is accepted only when
+  - one of those drawings reproduces the cell's pixels (every channel within PIX_TOL), and
+  - no look-alike reading (one character swapped within a CONFUSABLE group) reproduces them too.
+A look-alike that matches alone replaces the reading. A capture from another renderer, PC setting, zoom or font
+version matches nothing and stays in review."""
+import atexit
+import html
+import os
+import threading
+import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from PIL import Image
+
+PHASES = 64  # Chromium lays text out in 1/64 px units: every start position within a device pixel
+PROBE = (0, 16, 32, 48)  # first pass: the ink box size barely depends on the phase
+PIX_TOL = 20  # per channel; the same page drawn by headless and windowed Edge differs by <= 6
+INK = 60  # |pixel - background| summed over RGB: ink, as in the web cell crops
+SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)  # Windows display scaling
+MAX_PAGE_PX = 7000  # screenshot height limit per launch (device px)
+MAX_PAGE_AREA = 24e6  # and pixel count
+CONFUSABLE = [
+    "Il1|i!j", "O0oDQ", "S5s", "B83", "Z2z", "G6C", "gq9", "uvμ", "nh", "ceo", ".,·", "-–—−_~",
+    "'’`‘", "\"“”", ":;", "x×X", "°ºo", "([{", ")]}", "/\\|", "rt", "fr", "EF", "PR", "MN", "VW",
+    "KX", "UV",
+]
+_SWAPS: Dict[str, str] = {}
+for _g in CONFUSABLE:
+    for _ch in _g:
+        _SWAPS[_ch] = _SWAPS.get(_ch, "") + _g.replace(_ch, "")
+
+_BROWSER_PATHS = [
+    r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+    r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+    r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe",
+    r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+    r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+    r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+]
+
+Font = Tuple[str, int, float, float]  # family, weight, css px, device scale
+Item = Tuple[str, Font, Tuple[int, int, int]]  # text, font, background
+
+
+def find_browser() -> Optional[str]:
+    if os.environ.get("FINE_OCR_BROWSER_CHECK", "1") == "0":
+        return None
+    for p in _BROWSER_PATHS:
+        p = os.path.expandvars(p)
+        if "%" not in p and os.path.isfile(p):
+            return p
+    return None
+
+
+def look_alikes(text: str) -> List[str]:
+    return list(dict.fromkeys(text[:i] + alt + text[i + 1 :] for i, ch in enumerate(text) for alt in _SWAPS.get(ch, "")))
+
+
+_profiles: Optional[str] = None  # one browser profile per worker thread, kept for the life of the process
+
+
+def _profile_dir() -> str:
+    global _profiles
+    if _profiles is None:
+        _profiles = tempfile.mkdtemp(prefix=f"fine_ocr_web_{os.getpid()}_edge_")
+        atexit.register(shutil.rmtree, _profiles, True)
+    return os.path.join(_profiles, f"profile_{threading.get_ident()}")
+
+
+def _width_css(text: str, px: float) -> int:
+    return int(sum(px * (1.05 if ord(c) >= 0x1100 else 0.75) for c in text)) + 16
+
+
+def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequence[int], scale: float, tag: str):
+    """Draw every item once per phase, phases side by side. Returns [item][phase] device-pixel crops."""
+    px = max(f[2] for _, f, _ in items)
+    rh = int(px * 1.8) + 8  # css row height
+    cw = max(_width_css(t, f[2]) for t, f, _ in items)  # css cell width
+    parts = []
+    for i, (text, (fam, weight, size, _), bg) in enumerate(items):
+        fam_css = fam.replace("\\", "").replace("'", "")
+        style = f'font:{"bold " if weight >= 600 else ""}{size}px \'{fam_css}\';color:#000;white-space:pre;line-height:normal'
+        for j, k in enumerate(phases):
+            parts.append(
+                f'<div style="position:absolute;top:{i * rh}px;left:{j * cw}px;width:{cw}px;height:{rh}px;background:#{bg[0]:02x}{bg[1]:02x}{bg[2]:02x}"></div>'
+                f'<div style="position:absolute;top:{i * rh + 3}px;left:{j * cw + 6 + k / (PHASES * scale)}px;{style}">{html.escape(text)}</div>'
+            )
+    hp = os.path.join(work, f"{tag}.html")
+    with open(hp, "w", encoding="utf-8") as f:
+        f.write('<!doctype html><meta charset="utf-8"><body style="margin:0;background:#fff">' + "".join(parts) + "</body>")
+    out = os.path.join(work, f"{tag}.png")
+    subprocess.run(
+        [browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check",
+         "--disable-extensions", "--disable-sync", "--disable-background-networking", "--mute-audio",
+         f"--force-device-scale-factor={scale}", f"--user-data-dir={_profile_dir()}",
+         f"--screenshot={out}", f"--window-size={len(phases) * cw},{len(items) * rh}", "file:///" + hp.replace("\\", "/")],
+        capture_output=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    img = np.asarray(Image.open(out).convert("RGB")).astype(np.int16)
+    return [
+        [img[int(np.ceil(i * rh * scale)) : int((i + 1) * rh * scale), int(np.ceil(j * cw * scale)) : int((j + 1) * cw * scale)]
+         for j in range(len(phases))]
+        for i in range(len(items))
+    ]
+
+
+def render_all(browser: str, items: Sequence[Item], phases: Sequence[int]) -> List[List[np.ndarray]]:
+    """[item][phase] crops. Items are grouped by device scale and split into launches run in parallel."""
+    if not items:
+        return []
+    work = tempfile.mkdtemp(dir=os.path.dirname(_profile_dir()))
+    try:
+        jobs = []
+        for scale in sorted({f[3] for _, f, _ in items}):
+            idx = sorted((i for i, (_, f, _) in enumerate(items) if f[3] == scale), key=lambda i: len(items[i][0]))
+            j = 0
+            while j < len(idx):  # rows per launch: by the widest text so far, within height and area limits
+                n = 1
+                while j + n < len(idx):
+                    sub = [items[i] for i in idx[j : j + n + 1]]
+                    px = max(f[2] for _, f, _ in sub)
+                    rh = (int(px * 1.8) + 8) * scale
+                    cw = max(_width_css(t, f[2]) for t, f, _ in sub) * scale * len(phases)
+                    if (n + 1) * rh > MAX_PAGE_PX or (n + 1) * rh * cw > MAX_PAGE_AREA:
+                        break
+                    n += 1
+                jobs.append((scale, idx[j : j + n]))
+                j += n
+        out: List[List[np.ndarray]] = [[] for _ in items]
+
+        def run(n):
+            scale, idx = jobs[n]
+            for i, crops in zip(idx, _render_page(browser, work, [items[i] for i in idx], phases, scale, f"p{n}")):
+                out[i] = crops
+
+        with ThreadPoolExecutor(max_workers=max(2, min(6, (os.cpu_count() or 4) // 2))) as ex:
+            list(ex.map(run, range(len(jobs))))
+        return out
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _ink_box(a: np.ndarray, bg) -> Optional[Tuple[int, int, int, int]]:
+    ys, xs = np.where(np.abs(a - np.asarray(bg, np.int16)).sum(axis=2) > INK)
+    if not len(ys):
+        return None
+    return ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+
+
+def background(crop: np.ndarray) -> Tuple[int, int, int]:
+    edge = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]])
+    return tuple(int(v) for v in np.median(edge, axis=0))
+
+
+def match_error(crop: np.ndarray, bg, drawn: np.ndarray) -> Optional[float]:
+    """Mean |diff| (0..255) when `drawn` reproduces `crop` within PIX_TOL everywhere around the ink, else None."""
+    a, b = _ink_box(crop, bg), _ink_box(drawn, bg)
+    if a is None or b is None or (a[1] - a[0], a[3] - a[2]) != (b[1] - b[0], b[3] - b[2]):
+        return None
+    if min(a[0], a[2], b[0], b[2]) < 1 or a[1] >= crop.shape[0] or a[3] >= crop.shape[1] \
+            or b[1] >= drawn.shape[0] or b[3] >= drawn.shape[1]:
+        return None  # one background pixel around the ink on every side is compared too
+    d = np.abs(crop[a[0] - 1 : a[1] + 1, a[2] - 1 : a[3] + 1] - drawn[b[0] - 1 : b[1] + 1, b[2] - 1 : b[3] + 1])
+    return float(d.mean()) if d.max() <= PIX_TOL else None
+
+
+def _boxes(drawings: List[np.ndarray], bg) -> List[Optional[Tuple[int, int, int, int]]]:
+    """_ink_box of every drawing of one item at once (the phase crops differ by at most a pixel in size)."""
+    h = min(d.shape[0] for d in drawings); w = min(d.shape[1] for d in drawings)
+    ink = sum(bg) - np.stack([d[:h, :w] for d in drawings]).sum(axis=3) > INK  # dark text on its background
+    rows, cols = ink.any(axis=2), ink.any(axis=1)
+    out = []
+    for r, c in zip(rows, cols):
+        if not r.any():
+            out.append(None)
+        else:
+            out.append((int(r.argmax()), int(h - r[::-1].argmax()), int(c.argmax()), int(w - c[::-1].argmax())))
+    return out
+
+
+def _matches(browser: str, pairs: List[Tuple[int, Item]], prepared) -> Dict[int, float]:
+    """pairs: (cell index, item) -> {pair index: mean error} for items some phase reproduces.
+    Probe phases first; all 64 only for items whose ink box height fits and width is within a pixel."""
+    cell_box = [_ink_box(c, bg) for c, bg, _ in prepared]
+
+    def size(b):
+        return (b[1] - b[0], b[3] - b[2])
+
+    probe = render_all(browser, [it for _, it in pairs], PROBE)
+    keep = []
+    for n, ((ci, _), dr) in enumerate(zip(pairs, probe)):
+        ah, aw = size(cell_box[ci])
+        if any(b and size(b)[0] == ah and abs(size(b)[1] - aw) <= 1 for b in _boxes(dr, prepared[ci][1])):
+            keep.append(n)
+    full = render_all(browser, [pairs[n][1] for n in keep], range(PHASES))
+    out: Dict[int, float] = {}
+    for n, dr in zip(keep, full):
+        crop, bg, _ = prepared[pairs[n][0]]
+        want = size(cell_box[pairs[n][0]])
+        errs = [e for d, b in zip(dr, _boxes(dr, bg)) if b and size(b) == want and (e := match_error(crop, bg, d)) is not None]
+        if errs:
+            out[n] = min(errs)
+    return out
+
+
+def font_candidates(face: str, weight: int, em_px: float) -> List[Font]:
+    """CSS sizes (half px, whole pt) at each display scale whose device em is within 1.5 px of em_px."""
+    sizes = {s / 2 for s in range(8, 160)} | {round(p * 4 / 3, 4) for p in range(6, 60)}
+    return [(face, weight, s, scale) for scale in SCALES for s in sorted(sizes) if abs(s * scale - em_px) <= 1.5]
+
+
+def _prepare(crop: np.ndarray, text: str):
+    bg = background(crop)
+    ok = bool(text) and _ink_box(crop, bg) is not None and np.abs(crop - np.asarray(bg, np.int16)).sum(axis=2).max() > 300
+    return (crop, bg, text) if ok else None  # needs dark ink: the drawings use black text
+
+
+def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.ndarray, str]]]]) -> Dict[tuple, List[Font]]:
+    """groups: key -> (candidate fonts, up to 4 calibration cells). Per key, the (at most two) browser sizes / scales
+    that reproduce the most calibration cells; [] when none does. All keys share the same browser launches."""
+    prepared, pairs, owner = [], [], []
+    for key, (fonts, cells) in groups.items():
+        for crop, text in cells:
+            p = _prepare(crop, text)
+            if p is not None:
+                prepared.append(p)
+                pairs += [(len(prepared) - 1, (text, f, p[1])) for f in fonts]
+                owner += [key] * len(fonts)
+    hits: Dict[tuple, Dict[Font, int]] = {k: {} for k in groups}
+    for n in _matches(browser, pairs, prepared):
+        f = pairs[n][1][1]
+        hits[owner[n]][f] = hits[owner[n]].get(f, 0) + 1
+    return {k: sorted(h, key=lambda f: -h[f])[:2] for k, h in hits.items()}
+
+
+def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> List[Optional[Tuple[str, float]]]:
+    """Per cell: (accepted reading, mean error) when exactly one of the reading and its look-alikes reproduces the
+    pixels in one of the cell's fitted fonts; else None. All cells share the same browser launches."""
+    prepared, pairs, where = [], [], []
+    for ci, (crop, text, fonts) in enumerate(cells):
+        p = _prepare(crop, text) if fonts else None
+        if p is None:
+            continue
+        prepared.append(p)
+        where.append(ci)
+        pairs += [(len(prepared) - 1, (cand, f, p[1])) for cand in [text] + look_alikes(text) for f in fonts]
+    found: Dict[int, Dict[str, float]] = {}
+    for n, e in _matches(browser, pairs, prepared).items():
+        i, (cand, _, _) = pairs[n]
+        found.setdefault(i, {})[cand] = min(e, found.get(i, {}).get(cand, e))
+    result: List[Optional[Tuple[str, float]]] = [None] * len(cells)
+    for i, hit in found.items():
+        if len(hit) == 1:  # exactly one reading reproduces the pixels
+            result[where[i]] = next(iter(hit.items()))
+    return result
+
+
+if __name__ == "__main__":  # self-check: a drawn string is found again, a look-alike is not
+    br = find_browser()
+    assert br, "no Edge / Chrome on this PC"
+    f = ("Arial", 400, 13.0, 1.0)
+    crop = render_all(br, [("Pin=-100uA", f, (255, 255, 255))], [37])[0][0]
+    assert fit_fonts(br, {"k": ([f, ("Arial", 400, 14.0, 1.0)], [(crop, "Pin=-100uA")])}) == {"k": [f]}
+    res = verify(br, [(crop, "Pln=-100uA", [f]), (crop, "Pin=-100uA", [])])
+    assert res[0] and res[0][0] == "Pin=-100uA" and res[1] is None, res
+    print("PASS browser_check", res)

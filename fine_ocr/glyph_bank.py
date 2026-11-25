@@ -11,7 +11,6 @@ import numpy as np
 
 from .font_backend import render_charset_rgb
 from .grid_detector import detect_table
-from .pdf_loader import PDFImageLoader
 
 # Default printable ASCII + datasheet symbols
 DEFAULT_CHARSET = (
@@ -218,6 +217,8 @@ class GlyphBank:
             gt_data = json.load(f)
 
         pairs: List[Tuple[np.ndarray, str]] = []
+
+        from .pdf_loader import PDFImageLoader  # only calibration reads PDFs: keeps worker processes light
 
         with PDFImageLoader(pdf_path) as loader:
             for page_entry in gt_data["pages"]:

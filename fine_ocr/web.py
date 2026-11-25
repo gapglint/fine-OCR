@@ -27,6 +27,7 @@ from .font_backend import HAS_WIN32, enumerate_system_fonts
 from .font_detector import _measure_font_height_for_target, build_auto_decoder_for_grid, estimate_font_heights_and_script
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import CellBox, TableGrid, TextLineStrip, detect_tables
+from . import browser_check
 from .line_decoder import DecodeResult, LineDecoder, MultiFontDecoder, _merge_line_results, refine_with_document_glyphs
 from .page_text import SHAPE_NCC as SHAPE_NCC_TEXT, raster_blocks
 from .structure import region_lines, table_regions
@@ -410,6 +411,63 @@ def _read_page_text(job: ExtractionJob, raster_pages: Dict[int, np.ndarray], dec
             job.page_blocks[pn] = []
 
 
+def _browser_cell(text: str) -> bool:
+    return bool(text.strip()) and "\n" not in text and "[?]" not in text and len(text) <= 60
+
+
+def _recheck_with_browser(job: ExtractionJob) -> None:
+    """Pass 3: review cells of screen captures are drawn again by this PC's Edge / Chrome (see browser_check).
+
+    The browser size and display scale are first fitted per detected font on a few of its cells (verified ones
+    first); fonts no drawing reproduces (GDI captures, other PCs) are dropped. All tables share the launches."""
+    browser = browser_check.find_browser()
+    if browser is None:
+        return
+    plan = []  # (table, font key, review cells)
+    groups: Dict[tuple, tuple] = {}
+    for tbl in job.tables:
+        if tbl.grid is None or tbl.decoder is None or tbl.font_fit < NO_FONT_BELOW or not tbl.audit_count():
+            continue
+        cand = [(ri, ci) for ri, row in enumerate(tbl.rows) for ci, t in enumerate(row) if _browser_cell(t)]
+        todo = [rc for rc in cand if not tbl.verified[rc[0]][rc[1]]]
+        if not todo:
+            continue
+        banks = [d.bank for d in [tbl.decoder.primary] + tbl.decoder.fallbacks]
+        keys = list(dict.fromkeys((b.font_face, b.font_weight, abs(b.font_height)) for b in banks))[:3]
+        plan.append((tbl, keys[0], todo))
+        calib = sorted(cand, key=lambda rc: (not tbl.verified[rc[0]][rc[1]], -len(tbl.rows[rc[0]][rc[1]])))[:4]
+        if keys[0] not in groups:
+            groups[keys[0]] = (
+                [f for k in keys for f in browser_check.font_candidates(*k)],
+                [(c.astype(np.int16), tbl.rows[ri][ci].strip()) for ri, ci in calib if (c := _text_crop(tbl, ri, ci)) is not None],
+            )
+    if not plan or job.cancel_event.is_set():
+        return
+    job.message = "브라우저 화면 글자 재확인 중..."
+    try:
+        fitted = browser_check.fit_fonts(browser, groups)
+        cells, where = [], []
+        for tbl, key, todo in plan:
+            for ri, ci in todo:
+                crop = _text_crop(tbl, ri, ci)
+                if crop is not None and fitted[key]:
+                    cells.append((crop.astype(np.int16), tbl.rows[ri][ci].strip(), fitted[key]))
+                    where.append((tbl, ri, ci))
+        res = browser_check.verify(browser, cells) if cells and not job.cancel_event.is_set() else []
+    except Exception:  # browser missing, blocked by policy or timed out: the cells simply stay in review
+        return
+    for (tbl, ri, ci), r in zip(where, res):
+        if r is None or tbl.verified[ri][ci]:
+            continue  # also skips a cell the user confirmed meanwhile
+        tbl.rows[ri][ci] = r[0]
+        tbl.verified[ri][ci] = True
+        tbl.worst_char_ncc[ri][ci] = 1.0
+        tbl.worst_char_mae[ri][ci] = r[1] / 255.0
+        tbl.reasons[ri][ci] = []
+        tbl.obs_canvases.pop((ri, ci), None)
+        tbl.recon_canvases.pop((ri, ci), None)
+
+
 def _run_job_thread(job: ExtractionJob) -> None:
     try:
         primary_bank: Optional[GlyphBank] = None
@@ -587,6 +645,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
 
         if line_log:
             _recheck_with_document_glyphs(job, line_log)
+        _recheck_with_browser(job)
         for tbl in job.tables:
             if tbl.grid is not None and tbl.page_rgb is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW:
                 _apply_layout(tbl)

@@ -18,7 +18,8 @@ PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. 글자�
 |---|---|
 | 글자 정보가 있는 PDF (데이터시트, 보고서, 통계 자료) | 텍스트 그대로 추출 |
 | Windows 기본 방식 (GDI) 으로 그린 화면 캡처 - 계측 · 설비 SW, 오래된 업무 프로그램 | **가장 잘 됨** - 내부 시험 730셀 정답 730, 검수 21셀 (2.9%) |
-| Excel · Chrome · Edge 등 최신 프로그램 화면 캡처 | 일부만 자동 확정 (시험에서 25~45%), 나머지는 검수 |
+| Edge · Chrome 화면 캡처 (같은 PC · 같은 배율에서 캡처) | 이 PC 의 Edge 로 글자를 다시 그려 대조 - 시험 캡처 2장에서 맞게 읽은 셀 전부 자동 확정 (84셀 중 71셀, 틀린 확정 0) |
+| Excel 등 그 밖의 최신 프로그램 화면 캡처, 다른 PC 에서 찍은 브라우저 캡처 | 일부만 자동 확정 (시험에서 25~45%), 나머지는 검수 |
 | 이 PC 에 없는 폰트로 된 화면 | 맞는 폰트 없음 → 전부 검수. 폰트 파일을 **폰트 폴더**에 넣으면 인식 |
 | 스캔본 · 사진 · 기울어진 문서 · 손글씨 | 지원 안 함 (전부 검수) |
 | 테두리 있는 표의 병합 셀 · 여러 단 머리글 | 원본 구조 그대로 복구 (Excel · Word) |
@@ -28,6 +29,7 @@ PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. 글자�
 - 모든 시험에서 틀린 값이 "검증 완료" 로 통과한 경우 0건 (내부 PDF 2,340셀, 공개 PDF 5종, 화면 캡처)
 - 읽지 못한 셀은 Excel · CSV 에 빈칸이 아니라 `[?]` 로 저장됨
 - 굵은 Arial 처럼 `I` (대문자 아이) 와 `l` (소문자 엘) 이 픽셀까지 같은 폰트에서는 둘 중 하나를 고를 근거가 없어 항상 검수로 표시
+- Edge 대조: 검수 셀의 읽은 글자를 Edge 로 1/64 픽셀 위치마다 다시 그려, 캡처와 픽셀이 같고 닮은 글자로 바꾼 후보 (`I`↔`l`, `0`↔`O` 등) 는 같지 않을 때만 확정. 바꾼 후보만 같으면 그 글자로 고쳐서 확정. Edge 는 창 없이 잠깐 실행되고 인터넷에 접속하지 않음. 끄기: 환경 변수 `FINE_OCR_BROWSER_CHECK=0`
 
 ## 설치 (Windows 10/11, 64비트)
 
@@ -61,8 +63,8 @@ PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. 글자�
 
 맞는 폰트를 못 찾은 표는 주황 안내가 뜸 → **글자 샘플 저장** 으로 이미지를 받아 폰트 식별 사이트 (예: WhatTheFont) 에서 이름을 찾고, 폰트 파일 (.ttf/.otf/.ttc) 을 **폰트 폴더** 에 넣은 뒤 다시 추출. 폰트는 설치되지 않고 이 프로그램에서만 쓰임.
 
-- 올린 파일 사본: `%TEMP%\fine_ocr_web_*` 에 임시 저장, 프로그램을 닫으면 삭제됨 (강제 종료 · 오류로 남은 것은 다음 실행 때 삭제)
-- 표는 CPU 코어 수에 맞춰 최대 6개 작업 프로세스가 나눠 읽음 (프로세스당 약 100MB). 이때 문서에서 배운 글자 정보가 `%TEMP%\fine_ocr_dec_*` 에 잠시 저장되고 끝나면 삭제됨 (프로그램이 강제 종료되면 작업 프로세스가 지우고 함께 종료)
+- 올린 파일 사본 · Edge 대조용 임시 폴더: `%TEMP%\fine_ocr_web_*` 에 임시 저장, 프로그램을 닫으면 삭제됨 (강제 종료 · 오류로 남은 것은 다음 실행 때 삭제)
+- 표는 CPU 코어 수에 맞춰 최대 6개 작업 프로세스가 나눠 읽음 (프로세스당 약 80MB, 2분 동안 쓰지 않으면 종료되어 메모리 반환). 이때 문서에서 배운 글자 정보가 `%TEMP%\fine_ocr_dec_*` 에 잠시 저장되고 끝나면 삭제됨 (프로그램이 강제 종료되면 작업 프로세스가 지우고 함께 종료)
 
 ## 소스에서 실행
 
@@ -75,7 +77,7 @@ python -m fine_ocr.cli extract "문서.pdf" --out output --prefix result
 
 빌드: `pip install pyinstaller` + [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) 후 `powershell -File tools\build_exe.ps1` → `dist\` 에 setup.exe 와 zip
 
-테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`
+테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`, `test_browser_check.py` (Edge 필요), `python -m fine_ocr.browser_check`
 
 한글 표 판별 모델 다시 만들기: `python tools\train_hangul_runs.py --final` (설치된 폰트로 글자를 그려 학습, 약 3분)
 
