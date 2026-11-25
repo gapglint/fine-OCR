@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -49,6 +49,7 @@ class TableGrid:
     section_region_y1: int
     rows: List[List[CellBox]]  # data rows only, shape [num_data_rows][num_cols]
     header_rows: List[List[CellBox]] = field(default_factory=list)
+    review: Dict[Tuple[int, int], str] = field(default_factory=dict)  # (data row, col) -> why it needs review
 
 
 def _cluster_indices(idx: np.ndarray, max_gap: int = 2) -> List[int]:
@@ -245,7 +246,8 @@ def _find_grid_lines_in_band(
     return h_lines, v_lines
 
 
-def _build_table_grid(rgb: np.ndarray, h_lines: List[int], v_lines: List[int], check_clipped: bool = True) -> TableGrid:
+def _build_table_grid(rgb: np.ndarray, h_lines: List[int], v_lines: List[int], check_clipped: bool = True,
+                      header_fill: bool = True) -> TableGrid:
     H, W, _ = rgb.shape
     gray = rgb.mean(axis=2)
 
@@ -285,7 +287,7 @@ def _build_table_grid(rgb: np.ndarray, h_lines: List[int], v_lines: List[int], c
 
     # Classify leading header rows (light gray / colored header fill distinct from white body)
     header_row_count = 0
-    for r in range(len(h_lines) - 1):
+    for r in range(len(h_lines) - 1 if header_fill else 0):
         y0, y1 = h_lines[r], h_lines[r + 1]
         if y1 - y0 < 8:
             continue
@@ -482,14 +484,20 @@ def detect_tables(rgb: np.ndarray) -> List[TableGrid]:
 
 BORDERLESS_MIN_ROWS = 3
 BORDERLESS_MIN_COLS = 3
+BORDERLESS_TWO_COL_MIN_ROWS = 4  # two columns need more evidence (two-column prose leaves the same blank band)
 BORDERLESS_FILL = 0.6  # each row has text in at least this share of the columns, each column in this share of rows
+BORDERLESS_SPILL_SHARE = 0.25  # at most this share of a table's lines may run across a column gap
 
 
 def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
     """A table without rules (idea from img2table, MIT: columns from whitespace that persists down the rows,
-    rows from text lines). The longest run of consecutive text lines that share at least 2 interior blank bands
-    (each wider than one line height) becomes the grid; cell text is still proven pixel by pixel like any other.
-    shortcut: a wrapped cell becomes two rows and a column must be blank top to bottom; upgrade for wrapped text."""
+    rows from text lines). Cell text is still proven pixel by pixel like any other.
+    - A line whose text runs across a column gap does not end the table: its cells are joined into the leftmost
+      one and sent to review ("spans_columns"), since it could also be two cells set too close together.
+    - A wrapped cell: a line closer to the one above than rows are to each other, with text only in columns the
+      row already uses, joins that row; the joined cell goes to review ("wrapped_cell_joined"), since a real row
+      set tightly would look the same.
+    - Two columns only when neither column reads like prose (many words, lines filling the column)."""
     gray = rgb.mean(axis=2)
     bg = float(np.median(gray))
     if bg < 200:
@@ -513,6 +521,7 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
         return None
     lh = float(np.median([b - a for a, b in lines]))
     gap_min = max(8, int(round(lh * 1.0)))
+    r_clear = max(2, int(gap_min * 0.3))  # a word space is ~0.3 line height: clear at a gap means wider than that
 
     def gaps(blank: np.ndarray) -> List[Tuple[int, int]]:
         """Interior blank runs at least gap_min wide (between the leftmost and rightmost ink)."""
@@ -533,36 +542,136 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
         return out
 
     line_blank = [~ink[a:b].any(axis=0) for a, b in lines]
-    best = None
-    for i in range(len(lines)):
-        blank = line_blank[i].copy()
-        j = i
-        while j + 1 < len(lines) and lines[j + 1][0] - lines[j][1] < 2.5 * lh:
-            nb = blank & line_blank[j + 1]
-            if len(gaps(nb)) < BORDERLESS_MIN_COLS - 1:
-                break
-            blank, j = nb, j + 1
-        g = gaps(blank)
-        n = j - i + 1
-        if n >= BORDERLESS_MIN_ROWS and len(g) >= BORDERLESS_MIN_COLS - 1 and (best is None or n > best[1] - best[0]):
-            best = (i, j + 1, g)
+
+    def clear_at(k: int, x: int) -> bool:
+        return bool(line_blank[k][max(0, x - r_clear) : x + r_clear + 1].all())
+
+    def best_run(min_cols: int, min_rows: int):
+        best = None
+        for i in range(len(lines)):
+            blank = line_blank[i].copy()
+            j = k = i  # j: last line whose blanks shaped the column gaps
+            pending: List[int] = []  # lines across a gap, kept only if the table goes on after them
+            spill = 0
+            while k + 1 < len(lines) and lines[k + 1][0] - lines[k][1] < 2.5 * lh:
+                k += 1
+                nb = blank & line_blank[k]
+                cur = gaps(blank)
+                ng = len(gaps(nb))
+                if j > i and ng < len(cur):  # gaps settled over 2+ lines: this line runs across one of them
+                    clear = sum(clear_at(k, (a + b) // 2) for a, b in cur)
+                    if 2 * clear >= len(cur) and spill + len(pending) < max(1, int(BORDERLESS_SPILL_SHARE * (k - i + 1))):
+                        pending.append(k)
+                        continue
+                if ng < min_cols - 1:
+                    break
+                blank, j = nb, k
+                spill += len(pending)
+                pending = []
+            g = gaps(blank)
+            n = j - i + 1
+            if n >= min_rows and len(g) >= min_cols - 1 and (best is None or n > best[1] - best[0]):
+                best = (i, j + 1, g)
+        return best
+
+    two_col = False
+    best = best_run(BORDERLESS_MIN_COLS, BORDERLESS_MIN_ROWS)
+    if best is None:
+        best = best_run(2, BORDERLESS_TWO_COL_MIN_ROWS)
+        two_col = True
     if best is None:
         return None
     i0, i1, g = best
-    xs = [x for a, b in lines[i0:i1] for x in np.where(ink[a:b].any(axis=0))[0][[0, -1]]]
+    if two_col and len(g) != 1:
+        return None
+    seps = [(a + b) // 2 for a, b in g]
+    ks = list(range(i0, i1))
+    sel = [lines[k] for k in ks]
+    xs = [x for a, b in sel for x in np.where(ink[a:b].any(axis=0))[0][[0, -1]]]
     left, right = max(0, min(xs) - 6), min(W - 1, max(xs) + 6)
-    v_lines = [left] + [(a + b) // 2 for a, b in g] + [right]
-    sel = lines[i0:i1]
-    h_lines = [max(0, sel[0][0] - max(3, int(lh * 0.4)))]
-    h_lines += [(sel[k][1] + sel[k + 1][0]) // 2 for k in range(len(sel) - 1)]
-    h_lines.append(min(H - 1, sel[-1][1] + max(3, int(lh * 0.4))))
+    v_lines = [left] + seps + [right]
+    ncols = len(v_lines) - 1
+    crossed = [{s for s, x in enumerate(seps) if not clear_at(k, x)} for k in ks]
+    occ = [{c for c in range(ncols) if ink[a:b, v_lines[c] + 1 : v_lines[c + 1]].any()} for a, b in sel]
+
+    if two_col:  # two-column prose or a bullet list also leaves one blank band down the lines
+        for c in range(2):
+            widths, words = [], []
+            for a, b in sel:
+                prof = ink[a:b, v_lines[c] + 1 : v_lines[c + 1]].any(axis=0)
+                on = np.where(prof)[0]
+                if len(on) == 0:
+                    continue
+                prof = prof[on[0] : on[-1] + 1]
+                widths.append(len(prof))
+                edges = np.diff(np.concatenate([[1], prof.astype(np.int8), [1]]))
+                runs = np.where(edges == 1)[0] - np.where(edges == -1)[0]
+                words.append(1 + int((runs >= max(3, round(0.25 * lh))).sum()))
+            if not widths:
+                return None
+            if np.median(words) >= 4 and np.mean(np.array(widths) >= 0.8 * max(widths)) >= 0.6:
+                return None  # a prose column
+            if c == 0 and np.median(widths) < 1.5 * lh:
+                return None  # bullets or numbers in front of text
+
+    # wrapped cells: line spacing inside a cell is tighter than the spacing between rows
+    spacing = [sel[t + 1][0] - sel[t][1] for t in range(len(sel) - 1)]
+    thr = None
+    srt = sorted(spacing)
+    if len(srt) >= 3:
+        t = max(range(1, len(srt)), key=lambda t: srt[t] / max(1, srt[t - 1]))
+        if srt[t] / max(1, srt[t - 1]) >= 1.6 and srt[t] - srt[t - 1] >= 3 and len(srt) - t >= 2:
+            thr = srt[t]
+    groups: List[List[int]] = [[0]]
+    for t in range(1, len(sel)):
+        used = set().union(*(occ[u] for u in groups[-1]))
+        if (thr is not None and spacing[t - 1] < thr and occ[t] and len(occ[t]) <= max(1, ncols // 2)
+                and occ[t] <= used and not crossed[t] and not any(crossed[u] for u in groups[-1])):
+            groups[-1].append(t)
+        else:
+            groups.append([t])
+    if len(groups) < (BORDERLESS_TWO_COL_MIN_ROWS if two_col else BORDERLESS_MIN_ROWS):
+        return None
+    pad = max(3, int(lh * 0.4))
+    h_lines = [max(0, sel[groups[0][0]][0] - pad)]
+    h_lines += [(sel[groups[r][-1]][1] + sel[groups[r + 1][0]][0]) // 2 for r in range(len(groups) - 1)]
+    h_lines.append(min(H - 1, sel[groups[-1][-1]][1] + pad))
     # a real table: text in most cells of each row and of each column (prose with aligned gaps fails this)
     filled = np.array([[ink[h_lines[r] + 1 : h_lines[r + 1], v_lines[c] + 1 : v_lines[c + 1]].any()
-                        for c in range(len(v_lines) - 1)] for r in range(len(h_lines) - 1)])
+                        for c in range(ncols)] for r in range(len(h_lines) - 1)])
     if (filled.mean(axis=1) < BORDERLESS_FILL).any() or (filled.mean(axis=0) < BORDERLESS_FILL).any():
         return None
     # plain ints: cell boxes go to the browser as JSON
-    return _build_table_grid(rgb, [int(v) for v in h_lines], [int(v) for v in v_lines], check_clipped=False)
+    h_lines, v_lines = [int(v) for v in h_lines], [int(v) for v in v_lines]
+    # a grey window background is not a header fill
+    grid = _build_table_grid(rgb, h_lines, v_lines, check_clipped=False, header_fill=bg >= 244)
+    data_row_at = {row[0].y0: ri for ri, row in enumerate(grid.rows) if row}
+    for r, grp in enumerate(groups):
+        ri = data_row_at.get(h_lines[r])
+        if ri is None:
+            continue
+        # joined wrapped lines: the text is proven, that they belong to one cell (not a row of their own) is not
+        for c in set().union(*(occ[u] for u in grp[1:])):
+            grid.review[(ri, c)] = "wrapped_cell_joined"
+        cut = set().union(*(crossed[u] for u in grp))
+        if not cut:
+            continue
+        row = grid.rows[ri]
+        c0 = 0
+        while c0 < ncols:  # join each run of columns the text crosses into its leftmost cell
+            c1 = c0
+            while c1 in cut:
+                c1 += 1
+            if c1 > c0:
+                cell = row[c0]
+                crop = rgb[cell.y0 : cell.y1, cell.x0 : row[c1].x1]
+                sl, bgc = split_cell_lines(crop, pad=2)
+                row[c0] = replace(cell, x1=row[c1].x1, rgb=crop, bg_rgb=bgc, lines=sl, is_empty=not sl)
+                for c in range(c0 + 1, c1 + 1):
+                    row[c] = replace(row[c], lines=[], is_empty=True)
+                grid.review[(ri, c0)] = "spans_columns"
+            c0 = c1 + 1
+    return grid
 
 
 def _detect_bordered_tables(rgb: np.ndarray, gray: np.ndarray, all_h: List[int]) -> List[TableGrid]:

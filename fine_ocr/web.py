@@ -660,6 +660,10 @@ def _run_job_thread(job: ExtractionJob) -> None:
             _recheck_with_document_glyphs(job, line_log)
         _recheck_with_browser(job)
         for tbl in job.tables:
+            for (ri, ci), why in (tbl.grid.review.items() if tbl.grid is not None else ()):
+                if tbl.rows[ri][ci]:  # the text is proven, where it belongs is not
+                    tbl.verified[ri][ci] = False
+                    tbl.reasons[ri][ci] = sorted(set(tbl.reasons[ri][ci]) | {why})
             if tbl.grid is not None and tbl.page_rgb is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW:
                 _apply_layout(tbl)
             if tbl.grid is not None and tbl.decoder is not None and tbl.font_fit >= NO_FONT_BELOW and tbl.columns[:1] == ["Col_1"]:
