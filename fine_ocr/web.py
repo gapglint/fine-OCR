@@ -411,8 +411,7 @@ def _read_page_text(job: ExtractionJob, raster_pages: Dict[int, np.ndarray], dec
             job.page_blocks[pn] = []
 
 
-BROWSER_CHECK_SHARE = 0.1  # tables with at least this share of review cells get the browser re-draw check
-BROWSER_CHECK_JOB_SHARE = 0.15  # ...in documents with at least this share (Edge captures: 20-75%)
+BROWSER_CHECK_JOB_SHARE = 0.15  # documents with at least this share of review cells get the browser re-draw check (Edge captures: 20-75%)
 
 
 def _browser_cell(text: str) -> bool:
@@ -420,10 +419,12 @@ def _browser_cell(text: str) -> bool:
 
 
 def _recheck_with_browser(job: ExtractionJob) -> None:
-    """Pass 3: review cells of screen captures are drawn again by this PC's Edge / Chrome (see browser_check).
+    """Pass 3: cells of screen captures are drawn again by this PC's Edge / Chrome (see browser_check).
 
     The browser size and display scale are first fitted per detected font on a few of its cells (verified ones
-    first); fonts no drawing reproduces (GDI captures, other PCs) are dropped. All tables share the launches."""
+    first); fonts no drawing reproduces (GDI captures, other PCs) are dropped. In a table drawn by the browser the
+    GDI templates are only close, so every cell is checked: a review cell the browser reproduces is confirmed, a
+    verified cell it does not reproduce goes back to review. All tables share the launches."""
     browser = browser_check.find_browser()
     if browser is None:
         return
@@ -435,10 +436,8 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
     for tbl in job.tables:
         if tbl.grid is None or tbl.decoder is None or tbl.font_fit < NO_FONT_BELOW:
             continue
-        if tbl.audit_count() < BROWSER_CHECK_SHARE * max(1, tbl.cell_count()):
-            continue
         cand = [(ri, ci) for ri, row in enumerate(tbl.rows) for ci, t in enumerate(row) if _browser_cell(t)]
-        todo = [rc for rc in cand if not tbl.verified[rc[0]][rc[1]]]
+        todo = cand  # verified cells too: they may be confirmed wrongly on browser text
         if not todo:
             continue
         banks = [d.bank for d in [tbl.decoder.primary] + tbl.decoder.fallbacks]
@@ -461,13 +460,18 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
                 crop = _text_crop(tbl, ri, ci)
                 if crop is not None and fitted[key]:
                     cells.append((crop.astype(np.int16), tbl.rows[ri][ci].strip(), fitted[key]))
-                    where.append((tbl, ri, ci))
+                    where.append((tbl, ri, ci, tbl.rows[ri][ci], tbl.verified[ri][ci]))
         res = browser_check.verify(browser, cells) if cells and not job.cancel_event.is_set() else []
     except Exception:  # browser missing, blocked by policy or timed out: the cells simply stay in review
         return
-    for (tbl, ri, ci), r in zip(where, res):
-        if r is None or tbl.verified[ri][ci]:
-            continue  # also skips a cell the user confirmed meanwhile
+    for (tbl, ri, ci, text, was_ok), r in zip(where, res):
+        if r is None or tbl.rows[ri][ci] != text or tbl.verified[ri][ci] != was_ok:
+            continue  # not checkable, or the user changed / confirmed the cell meanwhile
+        if r is False:
+            if was_ok:  # the GDI match was only close: a wrong reading can pass it on browser text
+                tbl.verified[ri][ci] = False
+                tbl.reasons[ri][ci] = ["browser_redraw_mismatch"]
+            continue
         tbl.rows[ri][ci] = r[0]
         tbl.verified[ri][ci] = True
         tbl.worst_char_ncc[ri][ci] = 1.0

@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -27,7 +27,7 @@ MAX_PAGE_PX = 7000  # screenshot height limit per launch (device px)
 MAX_PAGE_AREA = 24e6  # and pixel count
 LAUNCH_TIMEOUT_S = 60
 CONFUSABLE = [
-    "Il1|i!j", "O0oDQ", "S5s", "B83", "Z2z", "G6C", "gq9", "uvμ", "nh", "ceo", ".,·", "-–—−_~",
+    "Il1|i!j", "O0oDQ", "S5s", "B83", "Z2z", "G6C", "gq9", "uvμµ", "nh", "ceo", ".,·", "-–—−_~",
     "'’`‘", "\"“”", ":;", "x×X", "°ºo", "([{", ")]}", "/\\|", "rt", "fr", "EF", "PR", "MN", "VW",
     "KX", "UV",
 ]
@@ -59,8 +59,34 @@ def find_browser() -> Optional[str]:
     return None
 
 
+# Hangul syllables: one jamo swapped within a group of similar shapes (13 px Malgun Gothic draws e.g. 혻 / 흓 within
+# 40 levels of each other). Indices: initial 0-18, vowel 0-20, final 0-27 (0 = none), syllable = 0xAC00 + (L*21+V)*28+T.
+_KO_L = [{0, 1, 15}, {2, 5}, {3, 4, 16, 5}, {6, 7, 8, 17}, {9, 10, 12, 13, 14}, {11, 18}]
+_KO_V = [{8, 12, 13, 17, 18}, {0, 2, 4, 6, 20}, {1, 3, 5, 7}, {9, 14}, {10, 15}, {11, 16, 19}]
+_KO_T = [{0, 1, 2, 3, 24}, {0, 4, 5, 6}, {0, 7, 8, 22, 23, 25}, {8, 9, 10, 11, 12, 13, 14, 15}, {0, 16, 17, 18, 26},
+         {0, 19, 20}, {0, 21, 27}]
+
+
+def _hangul_alikes(ch: str) -> List[str]:
+    n = ord(ch) - 0xAC00
+    if not 0 <= n < 11172:
+        return []
+    L, V, T = n // 588, n % 588 // 28, n % 28
+    out = set()
+    for groups, part in ((_KO_L, 0), (_KO_V, 1), (_KO_T, 2)):
+        cur = (L, V, T)[part]
+        for g in groups:
+            if cur in g:
+                for x in g - {cur}:
+                    l, v, t = [x if i == part else (L, V, T)[i] for i in range(3)]
+                    out.add(chr(0xAC00 + (l * 21 + v) * 28 + t))
+    return sorted(out)
+
+
 def look_alikes(text: str) -> List[str]:
-    return list(dict.fromkeys(text[:i] + alt + text[i + 1 :] for i, ch in enumerate(text) for alt in _SWAPS.get(ch, "")))
+    return list(dict.fromkeys(
+        text[:i] + alt + text[i + 1 :] for i, ch in enumerate(text) for alt in list(_SWAPS.get(ch, "")) + _hangul_alikes(ch)
+    ))
 
 
 def _width_css(text: str, px: float) -> int:
@@ -74,7 +100,7 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
     cw = max(_width_css(t, f[2]) for t, f, _ in items)  # css cell width
     parts = []
     for i, (text, (fam, weight, size, _), bg) in enumerate(items):
-        fam_css = fam.replace("\\", "").replace("'", "")
+        fam_css = "".join(c for c in fam if c not in "\\'\"<>&;{}")  # a face name goes into a style attribute
         style = f'font:{"bold " if weight >= 600 else ""}{size}px \'{fam_css}\';color:#000;white-space:pre;line-height:normal'
         for j, k in enumerate(phases):
             parts.append(
@@ -89,6 +115,10 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
     proc = subprocess.Popen(
         [browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check",
          "--disable-extensions", "--disable-sync", "--disable-background-networking", "--mute-audio",
+         # offline: every request goes to a dead local proxy and no name resolves (the page is a local file)
+         "--proxy-server=127.0.0.1:9", "--host-resolver-rules=MAP * ~NOTFOUND", "--disable-component-update",
+         "--disable-domain-reliability", "--no-pings", "--disable-client-side-phishing-detection",
+         "--disable-features=msSmartScreenProtection,OptimizationHints,Translate,MediaRouter,AutofillServerCommunication",
          f"--force-device-scale-factor={scale}", f"--user-data-dir={os.path.join(work, 'profile_' + tag)}",
          f"--screenshot={out}", f"--window-size={max(400, len(phases) * cw)},{max(300, len(items) * rh)}", "file:///" + hp.replace("\\", "/")],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -251,9 +281,10 @@ def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
     return out
 
 
-def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> List[Optional[Tuple[str, float]]]:
+def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> List[Union[None, bool, Tuple[str, float]]]:
     """Per cell: (accepted reading, mean error) when exactly one of the reading and its look-alikes reproduces the
-    pixels in one of the cell's fitted fonts; else None. All cells share the same browser launches."""
+    pixels in one of the cell's fitted fonts; False when checked but none or several do; None when the cell cannot
+    be checked (no fitted font, no dark ink). All cells share the same browser launches."""
     prepared, pairs, where = [], [], []
     for ci, (crop, text, fonts) in enumerate(cells):
         p = _prepare(crop, text) if fonts else None
@@ -266,10 +297,10 @@ def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> Lis
     for n, e in _matches(browser, pairs, prepared).items():
         i, (cand, _, _) = pairs[n]
         found.setdefault(i, {})[cand] = min(e, found.get(i, {}).get(cand, e))
-    result: List[Optional[Tuple[str, float]]] = [None] * len(cells)
-    for i, hit in found.items():
-        if len(hit) == 1:  # exactly one reading reproduces the pixels
-            result[where[i]] = next(iter(hit.items()))
+    result: List[Union[None, bool, Tuple[str, float]]] = [None] * len(cells)
+    for i, ci in enumerate(where):
+        hit = found.get(i, {})
+        result[ci] = next(iter(hit.items())) if len(hit) == 1 else False  # exactly one reading reproduces the pixels
     return result
 
 
@@ -277,8 +308,10 @@ if __name__ == "__main__":  # self-check: a drawn string is found again, a look-
     br = find_browser()
     assert br, "no Edge / Chrome on this PC"
     f = ("Arial", 400, 13.0, 1.0)
-    crop = render_all(br, [("Pin=-100uA", f, (255, 255, 255))], [37])[0][0]
-    assert fit_fonts(br, {"k": ([f, ("Arial", 400, 14.0, 1.0)], [(crop, "Pin=-100uA")])}) == {"k": [f]}
-    res = verify(br, [(crop, "Pln=-100uA", [f]), (crop, "Pin=-100uA", [])])
-    assert res[0] and res[0][0] == "Pin=-100uA" and res[1] is None, res
+    crop = render_all(br, [("Vin=-250nA", f, (255, 255, 255))], [37])[0][0]
+    assert fit_fonts(br, {"k": ([f, ("Arial", 400, 14.0, 1.0)], [(crop, "Vin=-250nA")])}) == {"k": [f]}
+    res = verify(br, [(crop, "Vln=-250nA", [f]), (crop, "Vin=-250nA", []), (crop, "Vin = -250nA", [f])])
+    assert res[0] and res[0][0] == "Vin=-250nA" and res[1] is None and res[2] is False, res
+    for x, y in [("혻", "흓"), ("톩", "툙"), ("홂", "흚"), ("µ", "μ"), ("I", "l")]:  # twins found by a full scan
+        assert y in look_alikes(x) and x in look_alikes(y), (x, y)
     print("PASS browser_check", res)

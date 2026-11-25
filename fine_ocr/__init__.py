@@ -10,7 +10,7 @@ for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     _os.environ.setdefault(_v, "1")
 
 # Public names load on first use (PEP 562): table-decoding worker processes import only what they run
-# (no PDF / web libraries), about 25 MB less each.
+# (no PDF / web libraries).
 _EXPORTS = {
     "PDFImageLoader": "pdf_loader", "PageImage": "pdf_loader", "PageContent": "pdf_loader",
     "detect_table": "grid_detector", "detect_tables": "grid_detector", "TableGrid": "grid_detector",

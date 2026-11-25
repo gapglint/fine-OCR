@@ -12,10 +12,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from fine_ocr import browser_check, web
 
 ROWS = [
-    ["Pin_OPEN1_lNB", "Vin=-100uA", "-0.70", "Pass"],
-    ["Delta_LEAK3", "Target = 1.244V", "0.006", "LSB"],
-    ["Trim_Il1", "VDD = 5.0V", "12.5", "ns"],
-    ["Offset_O0", "IDD = 2.5 mA", "1,234", "Fail"],
+    ["Gain_STAGE2_lNB", "Vos=-250uA", "-0.35", "Pass"],
+    ["Ramp_SLEW7", "Ref = 2.048V", "0.004", "LSB"],
+    ["Bias_Il1", "VCC = 3.3V", "47.5", "us"],
+    ["Offset_O0", "ICC = 1.2 mA", "2,468", "Fail"],
 ]
 
 
