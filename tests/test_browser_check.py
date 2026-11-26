@@ -33,7 +33,8 @@ def main():
     open(hp, "w", encoding="utf-8").write(page)
     truth = {c for r in ROWS for c in r}
     # this PC's rendering, then "another PC" with another ClearType contrast (its GDI reading 'IQ' -> 'lQ' once passed)
-    for name, flags in [("this PC", []), ("other contrast", ["--text-contrast=50"])]:
+    # and grayscale text (ClearType off / remote desktop): no GDI font fits, Edge-drawn glyphs read it
+    for name, flags in [("this PC", []), ("other contrast", ["--text-contrast=50"]), ("grayscale", ["--disable-lcd-text"])]:
         png = os.path.join(d, name.replace(" ", "_") + ".png")
         subprocess.run([browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1", *flags,
                         f"--user-data-dir={os.path.join(d, 'prof')}", f"--screenshot={png}", "--window-size=700,220",
