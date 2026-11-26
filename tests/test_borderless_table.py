@@ -128,6 +128,18 @@ def main():
                 [["Pin", "Name", "Function"], ["1", "VDD", "Supply input, decouple to GND"], ["2", "EN", "Enable, active high"],
                  ["3", "OUT", "Gate drive output, 4 A peak"], ["4", "GND", "Ground"]],
                 review_at=[(1, 2), (3, 2)])  # joined lines: proven text, unproven cell boundary
+    # Excel's wrapped cell: the other cells sit between its two lines, crossing every place a row border could
+    # pass. No two-row layout draws that, so the joined cell is proven (the rows above keep their labels on a line)
+    mid = [["Pin", "Name", "Function"], ["", "", "Supply input,"], ["1", "VDD", ""], ["", "", "decouple to GND"],
+           ["2", "EN", "Enable, active high"], ["", "", "Gate drive output,"], ["3", "OUT", ""], ["", "", "4 A peak"],
+           ["4", "GND", "Ground"]]
+    ys = [20, 50, 60, 70, 100, 130, 140, 150, 180]
+    t = read(render(mid, xs=[20, 120, 260], ys=ys))[0]
+    print("  between-lines rows", t.rows, t.reasons)
+    ok &= check("wrapped cells, labels between the lines", render(mid, xs=[20, 120, 260], ys=ys),
+                [["Pin", "Name", "Function"], ["1", "VDD", "Supply input, decouple to GND"], ["2", "EN", "Enable, active high"],
+                 ["3", "OUT", "Gate drive output, 4 A peak"], ["4", "GND", "Ground"]])
+    ok &= all(t.verified[r][2] for r in (1, 3))
     # columns 6 px apart (Excel AutoFit): a narrow gap and an aligned word space look alike, so every cell whose
     # column depends on that call is in review; none may stand verified in a wrong column
     t = read(render(TABLE, tight=6))[0]

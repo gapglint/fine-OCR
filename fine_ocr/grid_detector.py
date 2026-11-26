@@ -733,8 +733,20 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
                 grid.review[(ri, sp)] = grid.review[(ri, sp + 1)] = "narrow_column_gap"
         # joined wrapped lines: the text is proven, that they belong to one cell (not a row of their own) is not.
         # Lines touching (descenders on ascenders, Excel's wrapped Arial) were one line above; split in the cell
+        y0, y1 = h_lines[r] + 1, h_lines[r + 1]
+        col_rows = [np.where(ink[y0:y1, v_lines[c] + 1 : v_lines[c + 1]].any(axis=1))[0] for c in range(ncols)]
+
+        def one_row(c):
+            # every place a row border could pass between this cell's lines is crossed by a one-line cell of the
+            # same row, no taller than one line (Excel's labels sit between a wrapped cell's lines): no two-row layout
+            # draws this (Excel clips text at the row border, a browser row grows to its text)
+            gaps = [(a, b) for a, b in zip(col_rows[c][:-1], col_rows[c][1:]) if b > a + 1]
+            return bool(gaps) and all(any(len(o) and o[-1] - o[0] + 1 == len(o) <= 1.3 * lh and o[0] <= a and o[-1] >= b
+                                          for k, o in enumerate(col_rows) if k != c) for a, b in gaps)
+
         for c in set().union(*(occ[u] for u in grp[1:])) | {c for c, cell in enumerate(grid.rows[ri]) if len(cell.lines) > 1}:
-            grid.review[(ri, c)] = "wrapped_cell_joined"
+            if not one_row(c):
+                grid.review[(ri, c)] = "wrapped_cell_joined"
         cut = set().union(*(crossed[u] for u in grp))
         if not cut:
             continue
