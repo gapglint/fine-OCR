@@ -631,26 +631,12 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
 GRAY_KEYS = 3  # GDI-ranked fonts read with Edge-drawn glyphs (~15 s each)
 
 
-def _no_fringe(crops) -> bool:
-    """Text without ClearType colour fringes (ClearType off, remote desktop, a browser with LCD text off): on ink
-    pixels the channels differ by a few levels at most (ClearType text: 40+)."""
-    spread = []
-    for c in crops:
-        px = c.reshape(-1, 3).astype(np.int16)
-        bg = np.median(px, axis=0)
-        ink = np.abs(px - bg).sum(axis=1) > 120
-        spread.append(px[ink].max(axis=1) - px[ink].min(axis=1))
-    s = np.concatenate(spread) if spread else np.zeros(0)
-    return s.size >= 50 and float(np.percentile(s, 95)) <= 12
-
-
 def _recheck_gray_with_browser(job: ExtractionJob) -> None:
     """Pass 3b: a screenshot of grayscale text (no colour fringe) that no GDI font fits: GDI's grayscale glyphs
     are not Edge's (small Arial is drawn without anti-aliasing), so the GDI decoder reads nothing. The GDI ClearType
     score still ranks the right font first: the top fonts are each drawn by Edge in grayscale, their glyphs read the
     cells, and a reading is confirmed by the Edge re-draw alone (the usual unique-match rule). The font that
-    confirms most cells is kept. Latin text, display scale 1, CSS size = GDI em height only."""
-    # shortcut: scale 1 and one CSS size per GDI height; fit sizes / scales like _recheck_with_browser if captures need it
+    confirms most cells is kept. Latin text only."""
     if os.path.splitext(job.file_path)[1].lower() not in IMAGE_EXTS:
         return
     tables = [t for t in job.tables if t.grid is not None and t.font_fit < NO_FONT_BELOW and t.cell_bboxes is not None]
@@ -665,7 +651,7 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
         cells = [(ri, ci, c) for ri, row in enumerate(tbl.grid.rows) for ci, _ in enumerate(row)
                  if (c := _text_crop(tbl, ri, ci)) is not None and c.shape[0] > 8 and c.shape[1] > 8]
         strips = [st for row in tbl.grid.rows for c in row for st in c.lines]
-        if not cells or not strips or not _no_fringe([c for _, _, c in cells]):
+        if not cells or not strips or not browser_check.no_fringe([c for _, _, c in cells]):
             continue
         job.message = "흑백 글자 캡처: 브라우저 글자로 다시 읽는 중..."
         heights, has_hangul, _ = estimate_font_heights_and_script(strips)
@@ -691,13 +677,24 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
                 if dec2 is None:
                     continue
                 rows, _ = dec2.decode_table(tbl.grid, keep_audit_canvases=False)
+                # the first reading is close enough to fit the browser size and display scale (125 %: GDI em 16 for
+                # CSS 13 px); then read again with the fitted font's glyphs
+                calib = sorted(((c.astype(np.int16), rows[ri][ci].strip()) for ri, ci, c in cells if rows[ri][ci].strip()),
+                               key=lambda cr: -len(cr[1]))[:4]
+                cands = [f + ("gray",) for f in browser_check.font_candidates(face, w, float(abs(fh)))]
+                fonts = browser_check.fit_fonts(browser, {0: (cands, calib)})[0] if calib else []
+                if fonts and fonts[0] != font:
+                    dec3 = _edge_learned_decoder(browser, dec, fonts[:1], (browser_check.background(crop0), browser_check.text_colour(crop0)))
+                    if dec3 is not None:
+                        rows, _ = dec3.decode_table(tbl.grid, keep_audit_canvases=False)
+                fonts = fonts or [font]
                 todo = [(ri, ci, c) for ri, ci, c in cells if rows[ri][ci].strip()]
-                res = browser_check.verify(browser, [(c.astype(np.int16), rows[ri][ci].strip(), [font]) for ri, ci, c in todo])
+                res = browser_check.verify(browser, [(c.astype(np.int16), rows[ri][ci].strip(), fonts) for ri, ci, c in todo])
             except Exception:  # browser missing / blocked / timed out: the cells stay in review
                 return
             got = {(ri, ci): r for (ri, ci, _), r in zip(todo, res) if r}
             if best is None or len(got) > len(best[0]):
-                best = (got, rows, f"{face} {'Bold' if w >= 600 else 'Regular'} ({abs(fh)}px) Edge grayscale")
+                best = (got, rows, f"{face} {'Bold' if w >= 600 else 'Regular'} ({abs(fh)}px) Edge grayscale x{fonts[0][3]:g}")
         if not best or not best[0]:
             continue
         got, rows, name = best

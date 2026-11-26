@@ -353,6 +353,18 @@ def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
     return out
 
 
+def no_fringe(crops) -> bool:
+    """Text without ClearType colour fringes (ClearType off, remote desktop, a browser with LCD text off): on ink
+    pixels the channels differ by a few levels at most (ClearType text: 40+)."""
+    spread = []
+    for c in crops:
+        px = c.reshape(-1, 3).astype(np.int16)
+        ink = np.abs(px - np.median(px, axis=0)).sum(axis=1) > 120
+        spread.append(px[ink].max(axis=1) - px[ink].min(axis=1))
+    s = np.concatenate(spread) if spread else np.zeros(0)
+    return s.size >= 50 and float(np.percentile(s, 95)) <= 12
+
+
 def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.ndarray, str]]]]) -> Dict[tuple, List[Font]]:
     """For keys fit_fonts left without a font: a capture from another PC. Per calibration cell, the fonts whose
     default drawing of the reading has the cell's ink box size (+-1: size and scale right, pixels not; a misread
@@ -387,7 +399,9 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
                 continue
             lead = good[rnd]
             cells = [groups[k][1][lead]] + [c for n, c in enumerate(groups[k][1]) if n != lead]
-            tries[k] = ([tuple(f[:4]) + (lk,) for f in fs for lk in LOOKS if lk], cells)
+            # no colour fringe: grayscale smoothing only; a fringe: ClearType looks only (19 looks cost ~7 min)
+            gray = no_fringe([c for c, _ in groups[k][1]])
+            tries[k] = ([tuple(f[:4]) + (lk,) for f in fs for lk in LOOKS if lk and (lk == "gray") == gray], cells)
         if not tries:
             break
         out.update({k: v for k, v in fit_fonts(browser, tries).items() if v})
