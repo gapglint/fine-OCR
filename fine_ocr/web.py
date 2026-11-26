@@ -469,12 +469,17 @@ def _gdi_unique(crop: np.ndarray, line: str, banks) -> Optional[str]:
         return None
     b = min(size_off, key=lambda t: t[0])[2]
     hits = set()
-    for cand in [line] + browser_check.look_alikes(line):
-        drawn = render_line_exact(cand, b.font_face, b.font_weight, b.font_height, getattr(b, "quality", 6), bg, fg)
-        if drawn is not None and browser_check.match_error(crop, bg, drawn) is not None:
-            hits.add(cand)
-            if len(hits) > 1:
-                return None  # twins (I l in some fonts): nothing to choose by
+    q = getattr(b, "quality", 6)
+    # both ClearType modes: the font search can pick natural (6) where Excel drew classic (5) (Korean Malgun table)
+    for qq in (q, 11 - q) if q in (5, 6) else (q,):
+        for cand in [line] + browser_check.look_alikes(line):
+            drawn = render_line_exact(cand, b.font_face, b.font_weight, b.font_height, qq, bg, fg)
+            if drawn is not None and browser_check.match_error(crop, bg, drawn) is not None:
+                hits.add(cand)
+                if len(hits) > 1:
+                    return None  # twins (I l in some fonts): nothing to choose by
+        if hits:
+            break
     return hits.pop() if hits else None
 
 
@@ -486,9 +491,12 @@ def _recheck_with_gdi_redraw(job: ExtractionJob) -> None:
         if tbl.grid is None or tbl.decoder is None or tbl.font_fit < NO_FONT_BELOW or job.cancel_event.is_set():
             continue
         banks = [d.bank for d in [tbl.decoder.primary] + tbl.decoder.fallbacks]
+        shot = os.path.splitext(job.file_path)[1].lower() in IMAGE_EXTS
         for ri, row in enumerate(tbl.rows):
             for ci, text in enumerate(row):
-                if tbl.verified[ri][ci] or not text.strip() or "[?]" in text:
+                # verified cells too when _demote_close_twins would send them back (I l | matched only closely)
+                twin = shot and tbl.worst_char_mae[ri][ci] > GDI_EXACT_MAE and any(c in text for c in TWIN_STROKES)
+                if (tbl.verified[ri][ci] and not twin) or not text.strip() or "[?]" in text:
                     continue
                 cell = tbl.grid.rows[ri][ci]
                 lines = text.split("\n")
