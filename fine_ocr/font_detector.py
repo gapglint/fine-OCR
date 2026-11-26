@@ -419,6 +419,7 @@ def _auto_detect_font(
         has_hangul = True
 
     samples = _pick_sample_strips(grid, max_samples=4)
+    base_q = 6  # natural ClearType; grayscale templates (4) were tried: no gain on GDI grayscale, worse on Edge's
 
     # Build Tier 1 candidate list prioritized by detected script
     tier1_faces = [
@@ -434,7 +435,8 @@ def _auto_detect_font(
 
     best: Optional[DetectedFontProfile] = None
 
-    def _eval_face(face: str, weight: int, fh: int, tier: int, use_ko: bool, quality: int = 6) -> Optional[DetectedFontProfile]:
+    def _eval_face(face: str, weight: int, fh: int, tier: int, use_ko: bool, quality: Optional[int] = None) -> Optional[DetectedFontProfile]:
+        quality = base_q if quality is None else quality
         if gt_samples:
             if quality != 6:
                 return None
@@ -545,7 +547,7 @@ def _auto_detect_font(
             fh_cands = _measure_font_height_for_target(face, 400, obs_h, use_hangul=use_ko)
             fh0 = fh_cands[0]
             try:
-                b = GlyphBank.from_windows_gdi(face, fh0, weight=400, charset=fast_charset)
+                b = GlyphBank.from_windows_gdi(face, fh0, weight=400, charset=fast_charset, quality=base_q)
                 d = LineDecoder(b)
                 d.fast_probe = True
                 target_st = probe_strip[0]
@@ -618,8 +620,9 @@ def _best_neighbour_size(best: "DetectedFontProfile", evaluate, samples: List[Te
     if best.has_hangul or not samples:
         return best
     trials = [(fh, best.quality) for fh in (best.font_height - 1, best.font_height + 1)]
-    other = 5 if best.quality == 6 else 6
-    trials += [(fh, other) for fh in (best.font_height, best.font_height - 1, best.font_height + 1)]
+    if best.quality in (5, 6):  # the other ClearType mode (grayscale has none)
+        other = 5 if best.quality == 6 else 6
+        trials += [(fh, other) for fh in (best.font_height, best.font_height - 1, best.font_height + 1)]
     best_n = _exact_lines(samples, best.font_face, best.weight, best.font_height, best.quality)
     if best_n == len(samples):
         return best

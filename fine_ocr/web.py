@@ -31,7 +31,7 @@ from . import browser_check
 from .line_decoder import DecodeResult, LineDecoder, MultiFontDecoder, _merge_line_results, refine_with_document_glyphs
 from .page_text import SHAPE_NCC as SHAPE_NCC_TEXT, raster_blocks
 from .structure import region_lines, table_regions
-from .pdf_loader import PDFImageLoader, list_pdf_fonts, unmapped_text_reason
+from .pdf_loader import IMAGE_EXTS, PDFImageLoader, list_pdf_fonts, unmapped_text_reason
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 DATA_DIR = os.path.abspath("data")
@@ -82,6 +82,7 @@ class WebTableData:
     font_fit: float = 1.0  # share of cells whose glyph shapes matched the chosen font
     layout: Any = None  # original structure: {"rows", "cols", "cells": [{r, c, rs, cs, text, verified, header}]}
     pos: tuple = (0.0, 0.0, 1.0, 0.0)  # (x0, top, x1, bottom) as page shares: where the Word rebuild puts it
+    redrawn: set = field(default_factory=set)  # (row, col) cells a browser re-draw reproduced
 
     def audit_count(self) -> int:
         # every unverified cell, also ones with no text (ink no font could reproduce)
@@ -182,7 +183,7 @@ def _new_decoder(grid, primary_bank: Optional[GlyphBank], full_search: bool = Tr
     dec, prof = build_auto_decoder_for_grid(grid, primary_bank=primary_bank, enable_tier2=full_search)
     name = (
         f"{prof.font_face} {'Bold' if prof.weight >= 600 else 'Regular'} "
-        f"({abs(prof.font_height)}px){' ClearType' if prof.quality == 5 else ''}{' +KR' if prof.has_hangul else ''}"
+        f"({abs(prof.font_height)}px){ {5: ' ClearType', 4: ' Grayscale'}.get(prof.quality, '') }{' +KR' if prof.has_hangul else ''}"
     )
     return dec, name
 
@@ -560,6 +561,26 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
     job.message = "브라우저 화면 글자 재확인 중..."
     try:
         fitted = browser_check.fit_fonts(browser, groups)
+        # no fit, and GDI matched few of its verified cells exactly (a GDI capture: nearly all, a '-' or '1' of browser
+        # text: some): browser text from another PC, with other ClearType settings
+        def exact_share(k):
+            v = [tbl.worst_char_mae[r][c] <= GDI_EXACT_MAE for tbl, key, _ in plan if key == k
+                 for r in range(len(tbl.rows)) for c in range(len(tbl.rows[r]))
+                 if tbl.verified[r][c] and len(tbl.rows[r][c].strip()) >= 3]  # a '-' or 'V' can match exactly anyway
+            return sum(v) / len(v) if v else 0.0
+
+        # screenshots only: images in a PDF (resampled, ~6 min of look fits on a 19-page PDF) only lose confirmations
+        shot = os.path.splitext(job.file_path)[1].lower() in IMAGE_EXTS
+        other_pc = {k: groups[k] for k in groups if shot and not fitted[k] and exact_share(k) < 0.5}
+        if other_pc and not job.cancel_event.is_set():
+            # GDI scores sibling families alike ('Segoe UI Historic' for Segoe UI): the installed shorter names too
+            installed = set(enumerate_system_fonts())
+            for k, (fonts, cells) in list(other_pc.items()):
+                words = k[0].split()
+                sib = [" ".join(words[:n]) for n in range(len(words) - 1, 0, -1) if " ".join(words[:n]) in installed]
+                extra = [f for fam in sib for w in (k[1], 1100 - k[1]) for f in browser_check.font_candidates(fam, w, k[2])]
+                other_pc[k] = (list(dict.fromkeys(fonts + extra)), cells)
+            fitted.update({k: v for k, v in browser_check.fit_looks(browser, other_pc).items() if v})
         learned: Dict[int, Optional[MultiFontDecoder]] = {}
         for tbl, key, todo in plan:
             review = {(ri, ci) for ri, ci in todo if not tbl.verified[ri][ci]}
@@ -599,11 +620,35 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
             continue
         tbl.rows[ri][ci] = r[0]
         tbl.verified[ri][ci] = True
+        tbl.redrawn.add((ri, ci))
         tbl.worst_char_ncc[ri][ci] = 1.0
         tbl.worst_char_mae[ri][ci] = r[1] / 255.0
         tbl.reasons[ri][ci] = []
         tbl.obs_canvases.pop((ri, ci), None)
         tbl.recon_canvases.pop((ri, ci), None)
+
+
+TWIN_STROKES = "Il|"
+
+
+def _demote_close_twins(job: ExtractionJob) -> None:
+    """A glyph match that is only close (worst MAE above a pixel-exact GDI match: text drawn by a browser, or by
+    another PC with other ClearType settings) cannot tell I from l: 'IQ' passed as 'lQ' on a capture whose
+    ClearType contrast differed and that this PC's Edge therefore could not re-draw. Such cells with I, l or |
+    are proven only by a re-draw (GDI exact or browser); otherwise they go to review. Screenshots only: images in
+    a PDF are resampled (never pixel exact) and the document's own glyphs already tell I from l there (44 correct
+    cells went to review on a 19-page PDF)."""
+    if os.path.splitext(job.file_path)[1].lower() not in IMAGE_EXTS:
+        return
+    for tbl in job.tables:
+        if tbl.grid is None:
+            continue
+        for ri, row in enumerate(tbl.rows):
+            for ci, text in enumerate(row):
+                if (tbl.verified[ri][ci] and tbl.worst_char_mae[ri][ci] > GDI_EXACT_MAE
+                        and (ri, ci) not in tbl.redrawn and any(c in text for c in TWIN_STROKES)):
+                    tbl.verified[ri][ci] = False
+                    tbl.reasons[ri][ci] = ["lookalike_not_redrawn"]
 
 
 def _run_job_thread(job: ExtractionJob) -> None:
@@ -787,6 +832,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
             _recheck_with_document_glyphs(job, line_log)
         _recheck_with_gdi_redraw(job)
         _recheck_with_browser(job)
+        _demote_close_twins(job)
         for tbl in job.tables:
             for (ri, ci), why in (tbl.grid.review.items() if tbl.grid is not None else ()):
                 tbl.verified[ri][ci] = False  # the text may be proven, where it belongs is not

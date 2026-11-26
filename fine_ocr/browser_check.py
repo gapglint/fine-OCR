@@ -46,7 +46,19 @@ _BROWSER_PATHS = [
     r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
 ]
 
-Font = Tuple[str, int, float, float]  # family, weight, css px, device scale
+Font = tuple  # (family, weight, css px, device scale[, look]): look = a key of LOOKS, "" when left out
+# the text rendering of another PC: its ClearType contrast / gamma (ClearType tuner) or grayscale smoothing.
+# Tried only for a font this PC's default drawing fits in size but not in pixels (see fit_looks)
+LOOKS = {"": []}
+for _c in (0, 50, 100, 150, 200, 300):
+    for _g in (1400, 1800, 2200):
+        LOOKS[f"c{_c}g{_g}"] = [f"--text-contrast={_c}", f"--text-gamma={_g}"]
+LOOKS["gray"] = ["--disable-lcd-text"]
+LOOK_LEADS = range(3)  # calibration cells tried as the first one, at most
+
+
+def look(f: Font) -> str:
+    return f[4] if len(f) > 4 else ""
 Item = Tuple[str, Font, Tuple[Tuple[int, int, int], Tuple[int, int, int]]]  # text, font, (background, text colour)
 
 
@@ -122,13 +134,14 @@ def _width_css(text: str, px: float) -> int:
     return int(sum(px * (1.05 if ord(c) >= 0x1100 else 0.75) for c in text)) + 16
 
 
-def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequence[int], scale: float, tag: str):
+def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequence[int], scale: float, tag: str,
+                 flags: Sequence[str] = ()):
     """Draw every item once per phase, phases side by side. Returns [item][phase] device-pixel crops."""
     px = max(f[2] for _, f, _ in items)
     rh = int(px * 1.8) + 8  # css row height
     cw = max(_width_css(t, f[2]) for t, f, _ in items)  # css cell width
     parts = []
-    for i, (text, (fam, weight, size, _), (bg, fg)) in enumerate(items):
+    for i, (text, (fam, weight, size, *_), (bg, fg)) in enumerate(items):
         fam_css = "".join(c for c in fam if c not in "\\'\"<>&;{}")  # a face name goes into a style attribute
         style = f'font:{"bold " if weight >= 600 else ""}{size}px \'{fam_css}\';color:#{fg[0]:02x}{fg[1]:02x}{fg[2]:02x};white-space:pre;line-height:normal'
         for j, k in enumerate(phases):
@@ -148,7 +161,7 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
          "--proxy-server=127.0.0.1:9", "--host-resolver-rules=MAP * ~NOTFOUND", "--disable-component-update",
          "--disable-domain-reliability", "--no-pings", "--disable-client-side-phishing-detection",
          "--disable-features=msSmartScreenProtection,OptimizationHints,Translate,MediaRouter,AutofillServerCommunication",
-         f"--force-device-scale-factor={scale}", f"--user-data-dir={os.path.join(work, 'profile_' + tag)}",
+         *flags, f"--force-device-scale-factor={scale}", f"--user-data-dir={os.path.join(work, 'profile_' + tag)}",
          f"--screenshot={out}", f"--window-size={max(400, len(phases) * cw)},{max(300, len(items) * rh)}", "file:///" + hp.replace("\\", "/")],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -176,8 +189,8 @@ def render_all(browser: str, items: Sequence[Item], phases: Sequence[int], consu
     work = tempfile.mkdtemp(prefix=f"fine_ocr_web_{os.getpid()}_edge_")  # pid: see web.remove_stale_temp_dirs
     try:
         jobs = []
-        for scale in sorted({f[3] for _, f, _ in items}):
-            idx = sorted((i for i, (_, f, _) in enumerate(items) if f[3] == scale), key=lambda i: len(items[i][0]))
+        for scale, lk in sorted({(f[3], look(f)) for _, f, _ in items}):  # one launch per scale and look
+            idx = sorted((i for i, (_, f, _) in enumerate(items) if (f[3], look(f)) == (scale, lk)), key=lambda i: len(items[i][0]))
             j = 0
             while j < len(idx):  # rows per launch: by the widest text so far, within height and area limits
                 n = 1
@@ -189,13 +202,13 @@ def render_all(browser: str, items: Sequence[Item], phases: Sequence[int], consu
                     if (n + 1) * rh > MAX_PAGE_PX or (n + 1) * rh * cw > MAX_PAGE_AREA:
                         break
                     n += 1
-                jobs.append((scale, idx[j : j + n]))
+                jobs.append((scale, lk, idx[j : j + n]))
                 j += n
         out: List[List[np.ndarray]] = [[] for _ in items]
 
         def run(n):
-            scale, idx = jobs[n]
-            for i, crops in zip(idx, _render_page(browser, work, [items[i] for i in idx], phases, scale, f"p{n}")):
+            scale, lk, idx = jobs[n]
+            for i, crops in zip(idx, _render_page(browser, work, [items[i] for i in idx], phases, scale, f"p{n}", LOOKS[lk])):
                 if consume is None:
                     out[i] = crops
                 else:
@@ -321,7 +334,7 @@ def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
     dropped after one round. All keys share the same browser launches."""
     first = _fit_hits(browser, {k: (f, c[:1]) for k, (f, c) in groups.items()})
     # the rest: the first cell's fonts and the other weight at the same sizes (bold header over regular rows)
-    rest = {k: (list(dict.fromkeys(g for f in first[k] for g in (f, (f[0], 1100 - f[1], f[2], f[3])))), c[1:])
+    rest = {k: (list(dict.fromkeys(g for f in first[k] for g in (f, (f[0], 1100 - f[1]) + tuple(f[2:])))), c[1:])
             for k, (f, c) in groups.items() if first[k] and len(c) > 1}
     more = _fit_hits(browser, rest) if rest else {}
     out = {}
@@ -337,6 +350,47 @@ def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
                 pick.append(f)
                 covered |= h[f]
         out[k] = pick
+    return out
+
+
+def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.ndarray, str]]]]) -> Dict[tuple, List[Font]]:
+    """For keys fit_fonts left without a font: a capture from another PC. Per calibration cell, the fonts whose
+    default drawing of the reading has the cell's ink box size (+-1: size and scale right, pixels not; a misread
+    cell fits none) are tried in every LOOKS rendering, the cells that fitted a size first."""
+    sized: Dict[tuple, Dict[Font, set]] = {}
+    prepared, pairs, owner = [], [], []
+    for key, (fonts, cells) in groups.items():
+        for n, cell in enumerate(cells):
+            p = _prepare(*cell)
+            if p is None:
+                continue
+            prepared.append(p)
+            pairs += [(len(prepared) - 1, (p[2], f, (p[1], p[3]))) for f in fonts]
+            owner += [(key, n)] * len(fonts)
+    boxes = [_ink_box(p[0], p[1]) for p in prepared]
+
+    def probe(n, dr):
+        ci = pairs[n][0]
+        h, w = boxes[ci][1] - boxes[ci][0], boxes[ci][3] - boxes[ci][2]
+        # +-1: another contrast moves the faintest edge pixels across the ink threshold
+        if any(b and abs(b[1] - b[0] - h) <= 1 and abs(b[3] - b[2] - w) <= 1 for b in _boxes(dr, prepared[ci][1])):
+            key, cell = owner[n]
+            sized.setdefault(key, {}).setdefault(pairs[n][1][1], set()).add(cell)
+
+    render_all(browser, [it for _, it in pairs], PROBE, probe)
+    out: Dict[tuple, List[Font]] = {}
+    for rnd in range(len(LOOK_LEADS)):  # each sized cell in turn leads the fit (a misread one fits no look)
+        tries = {}
+        for k, fs in sized.items():
+            good = sorted(set().union(*fs.values()))
+            if k in out or rnd >= len(good):
+                continue
+            lead = good[rnd]
+            cells = [groups[k][1][lead]] + [c for n, c in enumerate(groups[k][1]) if n != lead]
+            tries[k] = ([tuple(f[:4]) + (lk,) for f in fs for lk in LOOKS if lk], cells)
+        if not tries:
+            break
+        out.update({k: v for k, v in fit_fonts(browser, tries).items() if v})
     return out
 
 

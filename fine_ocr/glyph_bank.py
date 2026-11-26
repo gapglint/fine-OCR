@@ -165,7 +165,7 @@ class GlyphBank:
     @property
     def profile_name(self) -> str:
         w_str = "Bold" if self.font_weight >= 600 else "Regular"
-        q = " ClearType" if getattr(self, "quality", 6) == 5 else ""  # banks saved before quality existed: 6
+        q = {5: " ClearType", 4: " Grayscale"}.get(getattr(self, "quality", 6), "")  # banks saved before quality: 6
         return f"{self.font_face} {w_str} ({abs(self.font_height)}px){q}"
 
     @classmethod

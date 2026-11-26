@@ -29,12 +29,20 @@ def main():
     page = ('<!doctype html><meta charset="utf-8"><style>body{margin:20px;background:#fff;color:#000}'
             "table{border-collapse:collapse}td{border:1px solid #000;padding:4px 10px;font:13px Arial}</style>"
             f"<table>{body}</table>")
-    hp, png = os.path.join(d, "t.html"), os.path.join(d, "t.png")
+    hp = os.path.join(d, "t.html")
     open(hp, "w", encoding="utf-8").write(page)
-    subprocess.run([browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
-                    f"--user-data-dir={os.path.join(d, 'prof')}", f"--screenshot={png}", "--window-size=700,220",
-                    "file:///" + hp.replace("\\", "/")], capture_output=True, timeout=120)
     truth = {c for r in ROWS for c in r}
+    # this PC's rendering, then "another PC" with another ClearType contrast (its GDI reading 'IQ' -> 'lQ' once passed)
+    for name, flags in [("this PC", []), ("other contrast", ["--text-contrast=50"])]:
+        png = os.path.join(d, name.replace(" ", "_") + ".png")
+        subprocess.run([browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1", *flags,
+                        f"--user-data-dir={os.path.join(d, 'prof')}", f"--screenshot={png}", "--window-size=700,220",
+                        "file:///" + hp.replace("\\", "/")], capture_output=True, timeout=120)
+        run(d, png, truth, name)
+    print("PASS")
+
+
+def run(d, png, truth, name):
     counts = {}
     for flag in ("0", "1"):
         os.environ["FINE_OCR_BROWSER_CHECK"] = flag
@@ -45,9 +53,8 @@ def main():
         wrong = [t for t, v in cells if v and t not in truth]
         assert not wrong, f"wrong cells confirmed: {wrong}"
         counts[flag] = sum(v for _, v in cells)
-    print(f"verified without / with the Edge check: {counts['0']} / {counts['1']} of {len(truth)}")
+    print(f"{name}: verified without / with the Edge check: {counts['0']} / {counts['1']} of {len(truth)}")
     assert counts["1"] > counts["0"], counts
-    print("PASS")
 
 
 if __name__ == "__main__":
