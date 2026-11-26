@@ -731,8 +731,9 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
         for t in grp:  # this line is split at a gap narrower than a column gap: maybe a word space
             for sp in narrow_at[t]:
                 grid.review[(ri, sp)] = grid.review[(ri, sp + 1)] = "narrow_column_gap"
-        # joined wrapped lines: the text is proven, that they belong to one cell (not a row of their own) is not
-        for c in set().union(*(occ[u] for u in grp[1:])):
+        # joined wrapped lines: the text is proven, that they belong to one cell (not a row of their own) is not.
+        # Lines touching (descenders on ascenders, Excel's wrapped Arial) were one line above; split in the cell
+        for c in set().union(*(occ[u] for u in grp[1:])) | {c for c, cell in enumerate(grid.rows[ri]) if len(cell.lines) > 1}:
             grid.review[(ri, c)] = "wrapped_cell_joined"
         cut = set().union(*(crossed[u] for u in grp))
         if not cut:

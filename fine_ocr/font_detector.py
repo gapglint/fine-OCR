@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from .font_backend import (
+    render_line_exact,
     enumerate_system_fonts,
     font_supports_hangul as _font_supports_hangul,
     load_user_fonts,
@@ -77,6 +78,7 @@ class DetectedFontProfile:
     score_mae: float
     tier_used: int
     verified_ok: bool
+    quality: int = 6  # GDI lfQuality of the templates
 
 
 def _measure_font_height_for_target(
@@ -247,6 +249,7 @@ def _score_font_candidate_zero_shot(
     weight: int,
     font_height: int,
     use_hangul: bool,
+    quality: int = 6,
 ) -> Optional[Tuple[float, float]]:
     """
     Ultra-fast Zero-Shot scoring of a candidate (font_face, weight, font_height) on sample strips.
@@ -256,7 +259,7 @@ def _score_font_candidate_zero_shot(
     try:
         if use_hangul and not _font_supports_hangul(font_face):
             return None
-        bank = GlyphBank.from_windows_gdi(font_face=font_face, font_height=font_height, weight=weight)
+        bank = GlyphBank.from_windows_gdi(font_face=font_face, font_height=font_height, weight=weight, quality=quality)
         hbank = (
             HangulBank.get_or_build(font_face=font_face, font_height=font_height, weight=weight)
             if use_hangul
@@ -431,11 +434,13 @@ def _auto_detect_font(
 
     best: Optional[DetectedFontProfile] = None
 
-    def _eval_face(face: str, weight: int, fh: int, tier: int, use_ko: bool) -> Optional[DetectedFontProfile]:
+    def _eval_face(face: str, weight: int, fh: int, tier: int, use_ko: bool, quality: int = 6) -> Optional[DetectedFontProfile]:
         if gt_samples:
+            if quality != 6:
+                return None
             sc = _score_font_with_gt(gt_samples, face, weight, fh)
         else:
-            sc = _score_font_candidate_zero_shot(samples, face, weight, fh, use_hangul=use_ko)
+            sc = _score_font_candidate_zero_shot(samples, face, weight, fh, use_hangul=use_ko, quality=quality)
         if sc is None:
             return None
         ncc, mae = sc
@@ -448,6 +453,7 @@ def _auto_detect_font(
             score_mae=mae,
             tier_used=tier,
             verified_ok=(ncc >= lock_ncc),
+            quality=quality,
         )
 
     # --- Tier 0: fonts the user supplied as files (document font missing on this PC) ---
@@ -516,9 +522,9 @@ def _auto_detect_font(
                         if best is None or (cand.score_ncc - 0.5 * cand.score_mae) > (best.score_ncc - 0.5 * best.score_mae):
                             best = cand
                         if best.score_ncc >= 0.960:
-                            return best
+                            return _best_neighbour_size(best, _eval_face, samples)
         if best is not None and best.score_ncc >= lock_ncc:
-            return best
+            return _best_neighbour_size(best, _eval_face, samples)
 
     # --- Tier 2 Full-System Font Sweep (ALL ~150+ installed Windows fonts!) ---
     if enable_tier2 and (best is None or best.score_ncc < lock_ncc):
@@ -564,11 +570,65 @@ def _auto_detect_font(
                     if best is None or (cand.score_ncc - 0.5 * cand.score_mae) > (best.score_ncc - 0.5 * best.score_mae):
                         best = cand
                     if best.score_ncc >= lock_ncc:
-                        return best
+                        return _best_neighbour_size(best, _eval_face, samples)
 
     # --- Tier 3: Return best found (verified_ok=False if below lock_ncc -> triggers AUDIT_QUEUE) ---
     if best is None:
         return DetectedFontProfile("Arial", 400, heights[0], has_hangul, 0.0, 1.0, 3, False)
+    return best
+
+
+EXACT_PIX_TOL = 2  # a line GDI draws again: the capture of a GDI program differs by 0
+
+
+def _exact_lines(strips: List[TextLineStrip], face: str, weight: int, fh: int, quality: int) -> int:
+    """Sample lines that this font, read and then drawn again by GDI as whole lines, reproduces pixel for pixel."""
+    try:
+        dec = LineDecoder(GlyphBank.from_windows_gdi(font_face=face, font_height=fh, weight=weight, quality=quality))
+    except Exception:
+        return 0
+    n = 0
+    for st in strips:
+        text = dec.decode_line_rgb(st.ink_rgb)[0].text.strip()
+        crop = st.rgb.astype(np.int16)
+        edge = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]])
+        bg = np.median(edge, axis=0).astype(np.int16)
+        px = crop.reshape(-1, 3)
+        fg = px[int(px.sum(axis=1).argmin())]
+        drawn = render_line_exact(text, face, weight, fh, quality, tuple(int(v) for v in bg), tuple(int(v) for v in fg)) if text else None
+        if drawn is None:
+            continue
+        boxes = []
+        for a in (crop, drawn):
+            ys, xs = np.where(np.abs(a - bg).sum(axis=2) > 60)
+            boxes.append(None if not len(ys) else (ys.min(), ys.max() + 1, xs.min(), xs.max() + 1))
+        a, b = boxes
+        if a is None or b is None or (a[1] - a[0], a[3] - a[2]) != (b[1] - b[0], b[3] - b[2]):
+            continue
+        if np.abs(crop[a[0] : a[1], a[2] : a[3]] - drawn[b[0] : b[1], b[2] : b[3]]).max() <= EXACT_PIX_TOL:
+            n += 1
+    return n
+
+
+def _best_neighbour_size(best: "DetectedFontProfile", evaluate, samples: List[TextLineStrip]) -> "DetectedFontProfile":
+    """The first size over the lock score is not always the right one: Excel's Calibri at 18 px also scores 0.96
+    as 17 px (every 'i' then reads 'l'), Excel's Arial 17 px (classic ClearType, lfQuality 5) best as natural 16 px.
+    The sample scores barely separate these, so a neighbour (size +-1, the other ClearType mode) replaces the first
+    only when GDI, drawing the lines it reads, reproduces more of them pixel for pixel. Latin only."""
+    if best.has_hangul or not samples:
+        return best
+    trials = [(fh, best.quality) for fh in (best.font_height - 1, best.font_height + 1)]
+    other = 5 if best.quality == 6 else 6
+    trials += [(fh, other) for fh in (best.font_height, best.font_height - 1, best.font_height + 1)]
+    best_n = _exact_lines(samples, best.font_face, best.weight, best.font_height, best.quality)
+    if best_n == len(samples):
+        return best
+    for fh, q in trials:
+        n = _exact_lines(samples, best.font_face, best.weight, fh, q)
+        if n > best_n:
+            cand = evaluate(best.font_face, best.weight, fh, best.tier_used, best.has_hangul, q)
+            if cand is not None:
+                best, best_n = cand, n
     return best
 
 
@@ -599,6 +659,7 @@ def build_auto_decoder_for_grid(
             font_face=primary_bank.font_face,
             font_height=primary_bank.font_height,
             weight=alt_weight,
+            quality=getattr(primary_bank, "quality", 6),
         )
         alt_hbank = None
         if has_hangul and _font_supports_hangul(primary_bank.font_face):
@@ -623,6 +684,7 @@ def build_auto_decoder_for_grid(
         font_face=prof.font_face,
         font_height=prof.font_height,
         weight=prof.weight,
+        quality=prof.quality,
     )
     hbank = (
         HangulBank.get_or_build(prof.font_face, prof.font_height, prof.weight)
@@ -637,6 +699,7 @@ def build_auto_decoder_for_grid(
         font_face=prof.font_face,
         font_height=prof.font_height,
         weight=alt_weight,
+        quality=prof.quality,
     )
     alt_hbank = (
         HangulBank.get_or_build(prof.font_face, prof.font_height, alt_weight)

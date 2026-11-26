@@ -151,8 +151,10 @@ class GlyphBank:
         font_weight: int = 400,
         canvas_h: int = 24,
         baseline_y: int = 17,
+        quality: int = 6,
     ):
         self.templates = templates
+        self.quality = quality  # GDI lfQuality: 6 ClearType natural, 5 ClearType (Excel, classic apps)
         self.space_width = space_width
         self.font_face = font_face
         self.font_height = font_height
@@ -163,7 +165,8 @@ class GlyphBank:
     @property
     def profile_name(self) -> str:
         w_str = "Bold" if self.font_weight >= 600 else "Regular"
-        return f"{self.font_face} {w_str} ({abs(self.font_height)}px)"
+        q = " ClearType" if getattr(self, "quality", 6) == 5 else ""  # banks saved before quality existed: 6
+        return f"{self.font_face} {w_str} ({abs(self.font_height)}px){q}"
 
     @classmethod
     def from_windows_gdi(
@@ -204,6 +207,7 @@ class GlyphBank:
             font_weight=weight,
             canvas_h=canvas_h,
             baseline_y=baseline_y,
+            quality=quality,
         )
 
     def calibrate_from_ground_truth(
@@ -465,6 +469,7 @@ class GlyphBank:
             "font_weight": self.font_weight,
             "canvas_h": self.canvas_h,
             "baseline_y": self.baseline_y,
+            "quality": getattr(self, "quality", 6),
             "chars": [],
         }
         arrays: Dict[str, np.ndarray] = {}
@@ -518,6 +523,7 @@ class GlyphBank:
             font_weight=int(meta.get("font_weight", 400)),
             canvas_h=int(meta.get("canvas_h", 24)),
             baseline_y=int(meta.get("baseline_y", 17)),
+            quality=int(meta.get("quality", 6)),
         )
 
     def save(self, path: str) -> None:

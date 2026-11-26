@@ -497,6 +497,38 @@ def render_text_crop_rgb(text: str, font_face: str, weight: int, font_height: in
     return ink[ys[0] : ys[-1] + 1, xs[0] : xs[-1] + 1, :].copy()
 
 
+def render_line_exact(text: str, font_face: str, weight: int, font_height: int, quality: int,
+                      bg: Tuple[int, int, int], fg: Tuple[int, int, int]) -> Optional[np.ndarray]:
+    """`text` drawn by GDI TextOut exactly as a program would draw it (whole string: kerning and ClearType bleed
+    between letters included) in its colours: (h, w, 3) int16 screen pixels, ~10 px of background around."""
+    if not HAS_WIN32:
+        return None
+    ah = abs(font_height)
+    w_buf, h_buf = len(text) * ah + 40, ah * 2 + 20
+    hdc_screen = win32gui.GetDC(0)
+    hdc = win32ui.CreateDCFromHandle(hdc_screen)
+    memdc = hdc.CreateCompatibleDC()
+    bmp = win32ui.CreateBitmap()
+    bmp.CreateCompatibleBitmap(hdc, w_buf, h_buf)
+    memdc.SelectObject(bmp)
+    lf = win32gui.LOGFONT()
+    lf.lfHeight, lf.lfWeight, lf.lfQuality, lf.lfFaceName = font_height, weight, quality, font_face
+    hf = win32gui.CreateFontIndirect(lf)
+    hdc_raw = memdc.GetSafeHdc()
+    old = win32gui.SelectObject(hdc_raw, hf)
+    memdc.FillSolidRect((0, 0, w_buf, h_buf), bg[0] | bg[1] << 8 | bg[2] << 16)
+    memdc.SetTextColor(fg[0] | fg[1] << 8 | fg[2] << 16)
+    memdc.SetBkMode(1)  # transparent
+    memdc.TextOut(10, 10, text)
+    arr = np.frombuffer(bmp.GetBitmapBits(True), dtype=np.uint8).reshape(h_buf, w_buf, 4)[:, :, [2, 1, 0]].astype(np.int16)
+    win32gui.SelectObject(hdc_raw, old)
+    win32gui.DeleteObject(hf)
+    memdc.DeleteDC()
+    win32gui.DeleteObject(bmp.GetHandle())
+    win32gui.ReleaseDC(0, hdc_screen)
+    return arr
+
+
 def font_supports_hangul(font_face: str) -> bool:
     """Fast check (~1ms) whether `font_face` renders distinct Hangul glyphs ('가' != '나')."""
     a = render_text_crop_rgb("가", font_face, 400, -18)

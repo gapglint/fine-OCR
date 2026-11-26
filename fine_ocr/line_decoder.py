@@ -742,7 +742,9 @@ class LineDecoder:
         est_y0 = self.baseline_y - int(ry[-1])
         # Only trust row baseline hint if this cell's vertical alignment is within +-3px of the row hint
         # (prevents top-aligned cells like P10 C04 from inheriting a center-aligned C01 baseline!)
-        if hint_y_off is not None and abs(hint_y_off - est_y0) <= 3:
+        # a lone dash, dot or underscore has no baseline of its own ('-' read '.' or '_'): the row's baseline decides
+        flat = int(ry[-1] - ry[0]) + 1 <= 3
+        if hint_y_off is not None and (abs(hint_y_off - est_y0) <= 3 or flat):
             fast_cands = [hint_y_off, hint_y_off - 1, hint_y_off + 1]
         else:
             # the lowest ink is the baseline, or a descender 2-4 px below it (p, g, y: 'Package')
@@ -889,7 +891,7 @@ class LineDecoder:
                 is_single = len(cell.lines) == 1
                 for strip in cell.lines:
                     hint = None
-                    if is_single and row_base_y_in_cell is not None:
+                    if is_single and row_base_y_in_cell is not None and not (_multi_line_row(row) and _flat(strip)):
                         hint = self.baseline_y - (row_base_y_in_cell - strip.y0)
                     res, used_y_off = self.decode_line_rgb(
                         strip.ink_rgb, hint_y_off=hint, keep_canvases=keep_audit_canvases
@@ -1004,6 +1006,17 @@ def refine_with_document_glyphs(
     return MultiFontDecoder(rebuilt[0], fallbacks=rebuilt[1:])
 
 
+def _flat(strip) -> bool:
+    """A dash, dot or underscore alone: the line has no baseline of its own (decode_line_rgb uses the row's)."""
+    ry = np.where((strip.ink > 0.30).any(axis=1))[0]
+    return len(ry) > 0 and int(ry[-1] - ry[0]) + 1 <= 3
+
+
+def _multi_line_row(row) -> bool:
+    """A wrapped cell in the row: single-line cells may then sit at other heights (top / middle / bottom)."""
+    return any(len(c.lines) > 1 for c in row)
+
+
 class MultiFontDecoder:
     """
     Wraps a primary LineDecoder plus automatic fallback decoders (e.g., Bold, Korean, other font families/sizes).
@@ -1111,7 +1124,7 @@ class MultiFontDecoder:
             is_single = len(cell.lines) == 1
             for strip in cell.lines:
                 hint = None
-                if is_single and row_base_y_in_cell is not None:
+                if is_single and row_base_y_in_cell is not None and not (_multi_line_row(row) and _flat(strip)):
                     hint = self.primary.baseline_y - (row_base_y_in_cell - strip.y0)
                 res, used_y_off = self.decode_line_rgb(
                     strip.ink_rgb, hint_y_off=hint, keep_canvases=keep_audit_canvases

@@ -23,7 +23,7 @@ from starlette.routing import Route
 from .auditor import AuditItem, _make_diff_heatmap, write_audit_report
 from .cli import _detect_table_columns
 from .exporter import export_results
-from .font_backend import HAS_WIN32, enumerate_system_fonts
+from .font_backend import HAS_WIN32, enumerate_system_fonts, render_line_exact
 from .font_detector import _measure_font_height_for_target, build_auto_decoder_for_grid, estimate_font_heights_and_script
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import CellBox, TableGrid, TextLineStrip, detect_tables, split_cell_lines
@@ -182,7 +182,7 @@ def _new_decoder(grid, primary_bank: Optional[GlyphBank], full_search: bool = Tr
     dec, prof = build_auto_decoder_for_grid(grid, primary_bank=primary_bank, enable_tier2=full_search)
     name = (
         f"{prof.font_face} {'Bold' if prof.weight >= 600 else 'Regular'} "
-        f"({abs(prof.font_height)}px){' +KR' if prof.has_hangul else ''}"
+        f"({abs(prof.font_height)}px){' ClearType' if prof.quality == 5 else ''}{' +KR' if prof.has_hangul else ''}"
     )
     return dec, name
 
@@ -442,13 +442,75 @@ def _edge_learned_decoder(browser: str, dec: MultiFontDecoder, fonts, colours) -
                     if len(strips) == 1:
                         pairs.append((strips[0].ink_rgb, t, ""))
             got = bank.add_document_phases(pairs, exclude="", min_match_ncc=0.72) if pairs else {}
-            if os.environ.get("EDGE_LEARN_DEBUG"):
-                print("EDGE_LEARN", bank.profile_name, mine[0], len(pairs), "pairs", len(got), "of", len(chars), sorted(set(chars) - set(got)))
             if got:
                 learned = True
                 d = LineDecoder(bank, hangul_bank=d.hangul_bank, require_calibrated=d.require_calibrated)
         rebuilt.append(d)
     return MultiFontDecoder(rebuilt[0], fallbacks=rebuilt[1:]) if learned else None
+
+
+def _gdi_unique(crop: np.ndarray, line: str, banks) -> Optional[str]:
+    """The one reading among `line` and its look-alikes that GDI draws pixel for pixel like `crop`, else None.
+    The table font whose drawing of the reading comes closest in size is used; a line no font draws to within a
+    few pixels of its size is not this font's (skipped: most review cells of a GDI document). Single look-alike
+    swaps only: the glyph decoder misreads GDI text by one letter at most."""
+    bg, fg = browser_check.background(crop), browser_check.text_colour(crop)
+    a = browser_check._ink_box(crop, bg)
+    if a is None:
+        return None
+    size_off = []
+    for b in banks:
+        d = render_line_exact(line, b.font_face, b.font_weight, b.font_height, getattr(b, "quality", 6), bg, fg)
+        bx = browser_check._ink_box(d, bg) if d is not None else None
+        if bx is not None:
+            size_off.append((abs((bx[1] - bx[0]) - (a[1] - a[0])) + abs((bx[3] - bx[2]) - (a[3] - a[2])), id(b), b))
+    if not size_off or min(size_off)[0] > 4:
+        return None
+    b = min(size_off, key=lambda t: t[0])[2]
+    hits = set()
+    for cand in [line] + browser_check.look_alikes(line):
+        drawn = render_line_exact(cand, b.font_face, b.font_weight, b.font_height, getattr(b, "quality", 6), bg, fg)
+        if drawn is not None and browser_check.match_error(crop, bg, drawn) is not None:
+            hits.add(cand)
+            if len(hits) > 1:
+                return None  # twins (I l in some fonts): nothing to choose by
+    return hits.pop() if hits else None
+
+
+def _recheck_with_gdi_redraw(job: ExtractionJob) -> None:
+    """Review cells drawn again by GDI as whole lines in the table's fonts. The glyph-by-glyph match fails where a
+    program draws letters touching (ClearType bleed, kerning: Excel's wrapped Arial); a whole line that GDI
+    reproduces pixel for pixel, and no look-alike reading does, is proven."""
+    for tbl in job.tables:
+        if tbl.grid is None or tbl.decoder is None or tbl.font_fit < NO_FONT_BELOW or job.cancel_event.is_set():
+            continue
+        banks = [d.bank for d in [tbl.decoder.primary] + tbl.decoder.fallbacks]
+        for ri, row in enumerate(tbl.rows):
+            for ci, text in enumerate(row):
+                if tbl.verified[ri][ci] or not text.strip() or "[?]" in text:
+                    continue
+                cell = tbl.grid.rows[ri][ci]
+                lines = text.split("\n")
+                if len(lines) != len(cell.lines) or any(not ln.strip() or len(ln) > 80 for ln in lines):
+                    continue
+                proven = []
+                for strip, ln in zip(cell.lines, lines):
+                    crop = strip.rgb.astype(np.int16)
+                    xs = np.where((np.abs(crop - np.asarray(browser_check.background(crop), np.int16)).sum(axis=2) > browser_check.INK).any(axis=0))[0]
+                    if not len(xs):
+                        break
+                    got = _gdi_unique(crop[:, max(0, xs[0] - 3) : xs[-1] + 4], ln.strip(), banks)
+                    if got is None:
+                        break
+                    proven.append(got)
+                else:
+                    tbl.rows[ri][ci] = "\n".join(proven)
+                    tbl.verified[ri][ci] = True
+                    tbl.worst_char_ncc[ri][ci] = 1.0
+                    tbl.worst_char_mae[ri][ci] = 0.0  # pixel exact: the Edge re-check leaves it
+                    tbl.reasons[ri][ci] = []
+                    tbl.obs_canvases.pop((ri, ci), None)
+                    tbl.recon_canvases.pop((ri, ci), None)
 
 
 def _browser_cell(text: str) -> bool:
@@ -723,6 +785,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
 
         if line_log:
             _recheck_with_document_glyphs(job, line_log)
+        _recheck_with_gdi_redraw(job)
         _recheck_with_browser(job)
         for tbl in job.tables:
             for (ri, ci), why in (tbl.grid.review.items() if tbl.grid is not None else ()):

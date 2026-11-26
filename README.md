@@ -18,8 +18,9 @@ PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. 글자�
 |---|---|
 | 글자 정보가 있는 PDF (데이터시트, 보고서, 통계 자료) | 텍스트 그대로 추출 |
 | Windows 기본 방식 (GDI) 으로 그린 화면 캡처 - 계측 · 설비 SW, 오래된 업무 프로그램 | **가장 잘 됨** - 내부 시험 730셀 정답 730, 검수 21셀 (2.9%) |
-| Edge 화면 캡처 (이 PC 에서 캡처, 배율 무관) | 이 PC 의 Edge 로 글자를 다시 그려 대조 - 무작위 시험 표 9종 216셀에서 자동 확정 51% → 78~79%, 틀린 확정 1 → 0 |
-| Excel 등 그 밖의 최신 프로그램 화면 캡처, 다른 PC 에서 찍은 브라우저 캡처 (Chrome 은 시험 안 함) | 일부만 자동 확정 (시험에서 25~45%), 나머지는 검수 |
+| Edge 화면 캡처 (이 PC 에서 캡처, 배율 무관) | 이 PC 의 Edge 로 글자를 다시 그려 대조 - 무작위 시험 표 9종 216셀에서 자동 확정 51% → 78~80%, 틀린 확정 1 → 0 |
+| Excel 화면 캡처 (Excel 이 GDI ClearType 으로 그림) | 셀 문장을 GDI 로 통째로 다시 그려 대조 - 눈금선 없는 Excel 표 시험: Calibri · Arial · 맑은 고딕 표 76셀 모두 정답, 틀린 확정 0 (검수는 줄바꿈을 합친 셀 · 한글 띄어쓰기 열). 이전에는 Calibri 를 한 크기 작게 잡아 `i` 를 `l` 로 읽어 검수가 많았음 |
+| 그 밖의 최신 프로그램 화면 캡처, 다른 PC 에서 찍은 브라우저 캡처 (Chrome 은 시험 안 함) | 일부만 자동 확정 (시험에서 25~45%), 나머지는 검수 |
 | 이 PC 에 없는 폰트로 된 화면 | 맞는 폰트 없음 → 전부 검수. 폰트 파일을 **폰트 폴더**에 넣으면 인식 |
 | 스캔본 · 사진 · 기울어진 문서 · 손글씨 | 지원 안 함 (전부 검수) |
 | 테두리 있는 표의 병합 셀 · 여러 단 머리글 | 원본 구조 그대로 복구 (Excel · Word) |
@@ -28,6 +29,8 @@ PDF · 이미지 속 표를 Excel / CSV 로 뽑는 Windows 프로그램. 글자�
 - 검수 필요 셀은 틀렸다는 뜻이 아니라 "픽셀로 증명하지 못했다" 는 뜻
 - 모든 시험에서 틀린 값이 "검증 완료" 로 통과한 경우 0건 (내부 PDF 2,340셀, 공개 PDF 5종, 화면 캡처)
 - 읽지 못한 셀은 Excel · CSV 에 빈칸이 아니라 `[?]` 로 저장됨
+- 문장 통째 GDI 대조: 글자 하나씩 맞추면 어긋나지만 (붙은 글자의 ClearType 번짐 · 커닝) 문장 전체를 같은 폰트로 그리면 픽셀까지 같은 검수 셀은 확정. 닮은 글자 후보 중 정확히 하나만 같을 때만. 폰트 감지는 일반 ClearType (Excel · 오래된 프로그램) 과 Natural ClearType 을 모두 비교하고, 기준점을 넘은 크기의 위아래 크기도 비교함
+- 테두리 없는 표에서 `-` `.` `_` 하나만 있는 셀은 같은 행의 확정 셀 기준선으로 위치를 정함 (여러 줄 셀이 있는 행은 제외)
 - 굵은 Arial 처럼 `I` (대문자 아이) 와 `l` (소문자 엘) 이 픽셀까지 같은 폰트에서는 둘 중 하나를 고를 근거가 없어 항상 검수로 표시
 - Edge 대조: 검수 셀의 읽은 글자를 Edge 로 1/64 픽셀 위치마다 다시 그려, 캡처와 픽셀이 같고 닮은 글자로 바꾼 후보 (`I`↔`l`, `0`↔`O` 등) 는 같지 않을 때만 확정. 바꾼 후보만 같으면 그 글자로 고쳐서 확정. 화면 캡처가 있는 모든 문서에서 실행 (GDI 문서는 맞는 폰트가 없어 결과 변화 없이 약 8초 추가). 검수 셀이 적은 Edge 캡처에도 I↔l 오독이 확정으로 남는 경우가 있어서. 글자색 (`#555` 등 회색 글자) 과 배경색은 캡처에서 재서 그대로 그림. 굵은 머리글과 일반 본문은 각각 맞는 굵기를 찾음. Edge 로 그린 글자 견본을 배워 검수 셀을 다시 읽고 (예: `4.6` → `4.5`), 다시 읽은 값도 Edge 대조를 통과해야만 확정. 닮은 글자 후보에 `rn`↔`m`, 빠지거나 생긴 띄어쓰기, `I` `l` `i` 가 여러 개 틀린 경우도 포함 (후보 중 정확히 하나만 픽셀이 같을 때만 확정). Edge 가 그린 표는 이미 확정된 셀도 다시 대조해 다르게 그려지면 검수로 돌림 (GDI 가 픽셀까지 똑같이 재현한 셀은 제외). Edge 는 창 없이 잠깐 실행되며 접속 차단 옵션으로 띄움 (실행 중 외부 연결 0 확인). 끄기: 환경 변수 `FINE_OCR_BROWSER_CHECK=0`
 
@@ -77,7 +80,7 @@ python -m fine_ocr.cli extract "문서.pdf" --out output --prefix result
 
 빌드: `pip install pyinstaller` + [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) 후 `powershell -File tools\build_exe.ps1` → `dist\` 에 setup.exe 와 zip
 
-테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`, `test_browser_check.py` (Edge 필요), `test_borderless_table.py`, `python -m fine_ocr.browser_check`
+테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`, `test_browser_check.py` (Edge 필요), `test_borderless_table.py`, `test_gdi_redraw.py`, `python -m fine_ocr.browser_check`
 
 한글 표 판별 모델 다시 만들기: `python tools\train_hangul_runs.py --final` (설치된 폰트로 글자를 그려 학습, 약 3분)
 
