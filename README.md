@@ -80,7 +80,7 @@ python -m fine_ocr.cli extract "문서.pdf" --out output --prefix result
 
 빌드: `pip install pyinstaller` + [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) 후 `powershell -File tools\build_exe.ps1` → `dist\` 에 setup.exe 와 zip
 
-테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`, `test_browser_check.py` (Edge 필요), `test_borderless_table.py`, `test_gdi_redraw.py`, `python -m fine_ocr.browser_check`
+테스트: `python tests\test_multifont_korean.py`, `test_multi_font_job.py`, `test_korean_small_tables.py`, `test_small_table_detect.py`, `test_vector_text_check.py`, `test_export_unread.py`, `test_structure.py`, `test_page_text.py`, `test_browser_check.py` (Edge 필요), `test_borderless_table.py`, `test_gdi_redraw.py`, `test_decoder_pool.py`, `python -m fine_ocr.browser_check`
 
 한글 표 판별 모델 다시 만들기: `python tools\train_hangul_runs.py --final` (설치된 폰트로 글자를 그려 학습, 약 3분)
 

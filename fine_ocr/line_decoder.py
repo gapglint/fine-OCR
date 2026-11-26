@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import itertools
 import os
 import pickle
 import shutil
@@ -1148,6 +1149,7 @@ _POOL_WORKERS = max(1, min(6, (os.cpu_count() or 2) // 2))  # physical cores; ea
 _pool: Optional[ProcessPoolExecutor] = None
 _pool_dir: Optional[str] = None
 _worker_decoders: Dict[str, "MultiFontDecoder"] = {}
+_DECODER_SEQ = itertools.count()
 
 
 def _row_pool() -> Optional[ProcessPoolExecutor]:
@@ -1239,7 +1241,9 @@ def _decoder_file(dec: "MultiFontDecoder") -> str:
     global _pool_dir
     path = getattr(dec, "_pool_path", None)
     if path is None:
-        path = os.path.join(_pool_dir, f"{id(dec)}_{len(os.listdir(_pool_dir))}.pkl")
+        # never reused: workers cache decoders by path, and id() + a file count repeated once an old decoder's
+        # file was removed (a later table was then read with an earlier table's font)
+        path = os.path.join(_pool_dir, f"{os.getpid()}_{next(_DECODER_SEQ)}.pkl")
         with open(path, "wb") as f:
             pickle.dump(dec, f, protocol=pickle.HIGHEST_PROTOCOL)
         dec._pool_path = path
