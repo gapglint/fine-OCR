@@ -151,6 +151,17 @@ def main():
     parts = [["Part number", "FX-2040"], ["Package", "SOIC-8"], ["Supply voltage", "4.5 V to 5.5 V"],
              ["Temperature", "-40 to 125 C"], ["Output current", "4 A"]]
     ok &= check("two-column part data", render(parts, xs=[20, 220]), parts)
+    # word spaces aligned down the first column ('전원 전압' / '대기 전류'): one cell (header empty over the second
+    # word), in review since a column with an empty header would look the same
+    ko = [["항목", "기호", "최소", "최대"], ["전원 전압", "VDD", "4.5", "5.5"], ["대기 전류", "IQ", "0.8", "1.9"],
+          ["상승 시간", "tR", "-", "20"], ["동작 온도", "TA", "-40", "125"]]
+    ok &= check("Korean word spaces", render(ko, face="Malgun Gothic", xs=[20, 150, 230, 310]), ko,
+                review_at=[(r, 0) for r in range(1, 5)])
+    # a menu beside body text with as many lines: two columns on the pixels, the text runs on from line to line
+    side = [[a, b] for a, b in zip(["Home", "Products", "Support", "Downloads"], PROSE)]
+    found = read(render(side, xs=[20, 160], W=900))
+    print("menu beside body text, as many lines: tables", len(found))
+    ok &= not found
     bullets = [["*", "Short circuit protection"], ["*", "Thermal shutdown"], ["*", "Undervoltage lockout"], ["*", "Soft start"]]
     for name, page in [("prose", render(PROSE)), ("two text columns", render([[a[:38], b[:38]] for a, b in zip(PROSE, PROSE[::-1])], xs=[20, 400])),
                        ("bullet list", render(bullets, xs=[20, 50])),

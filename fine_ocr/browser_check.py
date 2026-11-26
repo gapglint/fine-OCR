@@ -8,6 +8,7 @@ a local page, no network) at all 64 sub-pixel start positions. The reading is ac
 A look-alike that matches alone replaces the reading. A capture from another renderer, PC setting, zoom or font
 version matches nothing and stays in review."""
 import html
+import itertools
 import os
 import shutil
 import subprocess
@@ -46,7 +47,7 @@ _BROWSER_PATHS = [
 ]
 
 Font = Tuple[str, int, float, float]  # family, weight, css px, device scale
-Item = Tuple[str, Font, Tuple[int, int, int]]  # text, font, background
+Item = Tuple[str, Font, Tuple[Tuple[int, int, int], Tuple[int, int, int]]]  # text, font, (background, text colour)
 
 
 def find_browser() -> Optional[str]:
@@ -83,10 +84,38 @@ def _hangul_alikes(ch: str) -> List[str]:
     return sorted(out)
 
 
+MULTI = [("rn", "m"), ("m", "rn"), ("cl", "d"), ("d", "cl"), ("vv", "w"), ("w", "vv"), ("hn", "m"), ("ri", "n"), ("li", "h")]
+MAX_SPACE_EDIT_LEN = 32
+STROKES = "Ili"  # GDI templates misread several of these in one browser word ('Rlse tlme', 'SuppIy voItage')
+MAX_STROKE_SPOTS = 3  # every combination is drawn: 3 ** 3 = 27 readings at most
+
+
 def look_alikes(text: str) -> List[str]:
-    return list(dict.fromkeys(
-        text[:i] + alt + text[i + 1 :] for i, ch in enumerate(text) for alt in list(_SWAPS.get(ch, "")) + _hangul_alikes(ch)
-    ))
+    """One look-alike letter swapped."""
+    out = [text[:i] + alt + text[i + 1 :] for i, ch in enumerate(text) for alt in list(_SWAPS.get(ch, "")) + _hangul_alikes(ch)]
+    return [t for t in dict.fromkeys(out) if t != text]
+
+
+def more_alikes(text: str) -> List[str]:
+    """Bigger misreads, tried only for cells no single swap explains: letter pairs, word spaces, several I l i."""
+    out = []
+    for a, b in MULTI:  # letter pairs read as one letter and back ('nurnber')
+        i = text.find(a)
+        while i >= 0:
+            out.append(text[:i] + b + text[i + len(a) :])
+            i = text.find(a, i + 1)
+    if len(text) <= MAX_SPACE_EDIT_LEN:  # a word space lost or invented between two letters ('Supplyvoltage')
+        out += [text[:i] + " " + text[i:] for i in range(1, len(text)) if text[i - 1] != " " != text[i]]
+        out += [text[:i] + text[i + 1 :] for i in range(1, len(text) - 1) if text[i] == " "]
+    spots = [i for i, ch in enumerate(text) if ch in STROKES]
+    if 2 <= len(spots) <= MAX_STROKE_SPOTS:
+        for combo in itertools.product(STROKES, repeat=len(spots)):
+            t = list(text)
+            for i, ch in zip(spots, combo):
+                t[i] = ch
+            out.append("".join(t))
+    single = set(look_alikes(text))
+    return [t for t in dict.fromkeys(out) if t != text and t not in single]
 
 
 def _width_css(text: str, px: float) -> int:
@@ -99,9 +128,9 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
     rh = int(px * 1.8) + 8  # css row height
     cw = max(_width_css(t, f[2]) for t, f, _ in items)  # css cell width
     parts = []
-    for i, (text, (fam, weight, size, _), bg) in enumerate(items):
+    for i, (text, (fam, weight, size, _), (bg, fg)) in enumerate(items):
         fam_css = "".join(c for c in fam if c not in "\\'\"<>&;{}")  # a face name goes into a style attribute
-        style = f'font:{"bold " if weight >= 600 else ""}{size}px \'{fam_css}\';color:#000;white-space:pre;line-height:normal'
+        style = f'font:{"bold " if weight >= 600 else ""}{size}px \'{fam_css}\';color:#{fg[0]:02x}{fg[1]:02x}{fg[2]:02x};white-space:pre;line-height:normal'
         for j, k in enumerate(phases):
             parts.append(
                 f'<div style="position:absolute;top:{i * rh}px;left:{j * cw}px;width:{cw}px;height:{rh}px;background:#{bg[0]:02x}{bg[1]:02x}{bg[2]:02x}"></div>'
@@ -138,8 +167,10 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
     ]
 
 
-def render_all(browser: str, items: Sequence[Item], phases: Sequence[int]) -> List[List[np.ndarray]]:
-    """[item][phase] crops. Items are grouped by device scale and split into launches run in parallel."""
+def render_all(browser: str, items: Sequence[Item], phases: Sequence[int], consume=None) -> List[List[np.ndarray]]:
+    """[item][phase] crops. Items are grouped by device scale and split into launches run in parallel.
+    With consume(item index, crops) each launch's crops are handed over as they come and not kept (thousands of
+    candidates at 64 phases fill the RAM); the result is then empty lists."""
     if not items:
         return []
     work = tempfile.mkdtemp(prefix=f"fine_ocr_web_{os.getpid()}_edge_")  # pid: see web.remove_stale_temp_dirs
@@ -165,7 +196,10 @@ def render_all(browser: str, items: Sequence[Item], phases: Sequence[int]) -> Li
         def run(n):
             scale, idx = jobs[n]
             for i, crops in zip(idx, _render_page(browser, work, [items[i] for i in idx], phases, scale, f"p{n}")):
-                out[i] = crops
+                if consume is None:
+                    out[i] = crops
+                else:
+                    consume(i, crops)
 
         with ThreadPoolExecutor(max_workers=max(2, min(6, (os.cpu_count() or 4) // 2))) as ex:
             list(ex.map(run, range(len(jobs))))
@@ -215,25 +249,32 @@ def _boxes(drawings: List[np.ndarray], bg) -> List[Optional[Tuple[int, int, int,
 def _matches(browser: str, pairs: List[Tuple[int, Item]], prepared) -> Dict[int, float]:
     """pairs: (cell index, item) -> {pair index: mean error} for items some phase reproduces.
     Probe phases first; all 64 only for items whose ink box height fits and width is within a pixel."""
-    cell_box = [_ink_box(c, bg) for c, bg, _ in prepared]
+    cell_box = [_ink_box(p[0], p[1]) for p in prepared]
 
     def size(b):
         return (b[1] - b[0], b[3] - b[2])
 
-    probe = render_all(browser, [it for _, it in pairs], PROBE)
-    keep = []
-    for n, ((ci, _), dr) in enumerate(zip(pairs, probe)):
+    keep = set()
+
+    def probe(n, dr):
+        ci = pairs[n][0]
         ah, aw = size(cell_box[ci])
         if any(b and size(b)[0] == ah and abs(size(b)[1] - aw) <= 1 for b in _boxes(dr, prepared[ci][1])):
-            keep.append(n)
-    full = render_all(browser, [pairs[n][1] for n in keep], range(PHASES))
+            keep.add(n)
+
+    render_all(browser, [it for _, it in pairs], PROBE, probe)
+    kept = sorted(keep)
     out: Dict[int, float] = {}
-    for n, dr in zip(keep, full):
-        crop, bg, _ = prepared[pairs[n][0]]
+
+    def full(k, dr):
+        n = kept[k]
+        crop, bg = prepared[pairs[n][0]][:2]
         want = size(cell_box[pairs[n][0]])
         errs = [e for d, b in zip(dr, _boxes(dr, bg)) if b and size(b) == want and (e := match_error(crop, bg, d)) is not None]
         if errs:
             out[n] = min(errs)
+
+    render_all(browser, [pairs[n][1] for n in kept], range(PHASES), full)
     return out
 
 
@@ -243,60 +284,88 @@ def font_candidates(face: str, weight: int, em_px: float) -> List[Font]:
     return [(face, weight, s, scale) for scale in SCALES for s in sorted(sizes) if abs(s * scale - em_px) <= 1.5]
 
 
+def text_colour(crop: np.ndarray) -> Tuple[int, int, int]:
+    """The darkest pixel: a stroke pixel the text covers fully has the text colour (#333, #555 on web pages)."""
+    px = crop.reshape(-1, 3)
+    c = px[int(px.sum(axis=1).argmin())]
+    return (0, 0, 0) if int(c.sum()) <= 24 else tuple(int(v) for v in c)
+
+
 def _prepare(crop: np.ndarray, text: str):
     bg = background(crop)
     ok = bool(text) and _ink_box(crop, bg) is not None and np.abs(crop - np.asarray(bg, np.int16)).sum(axis=2).max() > 300
-    return (crop, bg, text) if ok else None  # needs dark ink: the drawings use black text
+    return (crop, bg, text, text_colour(crop)) if ok else None  # needs dark ink on a light background
 
 
-def _fit_hits(browser: str, groups) -> Dict[tuple, Dict[Font, int]]:
+def _fit_hits(browser: str, groups) -> Dict[tuple, Dict[Font, set]]:
+    """key -> {font: indices of the calibration cells that font reproduces}"""
     prepared, pairs, owner = [], [], []
     for key, (fonts, cells) in groups.items():
-        for crop, text in cells:
+        for n, (crop, text) in enumerate(cells):
             p = _prepare(crop, text)
             if p is not None:
                 prepared.append(p)
-                pairs += [(len(prepared) - 1, (text, f, p[1])) for f in fonts]
-                owner += [key] * len(fonts)
-    hits: Dict[tuple, Dict[Font, int]] = {k: {} for k in groups}
+                pairs += [(len(prepared) - 1, (text, f, (p[1], p[3]))) for f in fonts]
+                owner += [(key, n)] * len(fonts)
+    hits: Dict[tuple, Dict[Font, set]] = {k: {} for k in groups}
     for n in _matches(browser, pairs, prepared):
-        f = pairs[n][1][1]
-        hits[owner[n]][f] = hits[owner[n]].get(f, 0) + 1
+        key, cell = owner[n]
+        hits[key].setdefault(pairs[n][1][1], set()).add(cell)
     return hits
 
 
 def fit_fonts(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.ndarray, str]]]]) -> Dict[tuple, List[Font]]:
-    """groups: key -> (candidate fonts, up to 4 calibration cells, best first). Per key, the (at most two) browser
-    sizes / scales that reproduce the most calibration cells; [] when none does. The first cell alone is tried
-    first: a GDI capture is dropped after one round. All keys share the same browser launches."""
+    """groups: key -> (candidate fonts, up to 4 calibration cells, best first). Per key, the two browser sizes /
+    scales that reproduce the most calibration cells, plus one per weight or size needed for a cell those miss (a
+    bold header over regular rows); [] when none does. The first cell alone is tried first: a GDI capture is
+    dropped after one round. All keys share the same browser launches."""
     first = _fit_hits(browser, {k: (f, c[:1]) for k, (f, c) in groups.items()})
-    rest = {k: (list(first[k]), c[1:]) for k, (f, c) in groups.items() if first[k] and len(c) > 1}
+    # the rest: the first cell's fonts and the other weight at the same sizes (bold header over regular rows)
+    rest = {k: (list(dict.fromkeys(g for f in first[k] for g in (f, (f[0], 1100 - f[1], f[2], f[3])))), c[1:])
+            for k, (f, c) in groups.items() if first[k] and len(c) > 1}
     more = _fit_hits(browser, rest) if rest else {}
     out = {}
     for k in groups:
-        h = dict(first[k])
-        for f, n in more.get(k, {}).items():
-            h[f] = h.get(f, 0) + n
-        out[k] = sorted(h, key=lambda f: -h[f])[:2]
+        h = {f: set(c) for f, c in first[k].items()}
+        for f, c in more.get(k, {}).items():
+            h.setdefault(f, set()).update(n + 1 for n in c)
+        best = sorted(h, key=lambda f: -len(h[f]))
+        pick = best[:2]
+        covered = set().union(*(h[f] for f in pick)) if pick else set()
+        for f in best[2:]:
+            if len(pick) < 4 and h[f] - covered:
+                pick.append(f)
+                covered |= h[f]
+        out[k] = pick
     return out
 
 
 def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> List[Union[None, bool, Tuple[str, float]]]:
     """Per cell: (accepted reading, mean error) when exactly one of the reading and its look-alikes reproduces the
     pixels in one of the cell's fitted fonts; False when checked but none or several do; None when the cell cannot
-    be checked (no fitted font, no dark ink). All cells share the same browser launches."""
-    prepared, pairs, where = [], [], []
+    be checked (no fitted font, no dark ink). Cells nothing reproduces get a second round with bigger misreads
+    (more_alikes); a single swap that twins with the reading was already seen in the first. All cells share the
+    same browser launches."""
+    prepared, where = [], []
     for ci, (crop, text, fonts) in enumerate(cells):
         p = _prepare(crop, text) if fonts else None
-        if p is None:
-            continue
-        prepared.append(p)
-        where.append(ci)
-        pairs += [(len(prepared) - 1, (cand, f, p[1])) for cand in [text] + look_alikes(text) for f in fonts]
+        if p is not None:
+            prepared.append(p)
+            where.append(ci)
     found: Dict[int, Dict[str, float]] = {}
-    for n, e in _matches(browser, pairs, prepared).items():
-        i, (cand, _, _) = pairs[n]
-        found.setdefault(i, {})[cand] = min(e, found.get(i, {}).get(cand, e))
+
+    def run(todo, cands, fonts):
+        pairs = [(i, (cand, f, (prepared[i][1], prepared[i][3]))) for i in todo
+                 for cand in cands(prepared[i][2]) for f in fonts(cells[where[i]][2])]
+        for n, e in _matches(browser, pairs, prepared).items():
+            i, (cand, _, _) = pairs[n]
+            found.setdefault(i, {})[cand] = min(e, found.get(i, {}).get(cand, e))
+
+    # the two best fonts first; the others (a bold header's weight) only for cells those leave unexplained
+    run(range(len(where)), lambda t: [t] + look_alikes(t), lambda f: f[:2])
+    rest = [i for i in range(len(where)) if i not in found]
+    run(rest, lambda t: [t] + look_alikes(t), lambda f: f[2:])
+    run([i for i in rest if i not in found], more_alikes, lambda f: f)
     result: List[Union[None, bool, Tuple[str, float]]] = [None] * len(cells)
     for i, ci in enumerate(where):
         hit = found.get(i, {})
@@ -308,10 +377,19 @@ if __name__ == "__main__":  # self-check: a drawn string is found again, a look-
     br = find_browser()
     assert br, "no Edge / Chrome on this PC"
     f = ("Arial", 400, 13.0, 1.0)
-    crop = render_all(br, [("Vin=-250nA", f, (255, 255, 255))], [37])[0][0]
+    crop = render_all(br, [("Vin=-250nA", f, ((255, 255, 255), (0, 0, 0)))], [37])[0][0]
     assert fit_fonts(br, {"k": ([f, ("Arial", 400, 14.0, 1.0)], [(crop, "Vin=-250nA")])}) == {"k": [f]}
     res = verify(br, [(crop, "Vln=-250nA", [f]), (crop, "Vin=-250nA", []), (crop, "Vin = -250nA", [f])])
     assert res[0] and res[0][0] == "Vin=-250nA" and res[1] is None and res[2] is False, res
+    grey = render_all(br, [("Vin=-250nA", f, ((242, 242, 242), (85, 85, 85)))], [11])[0][0]  # #555 text on a zebra row
+    assert text_colour(grey) == (85, 85, 85), text_colour(grey)
+    g = verify(br, [(grey, "Vin=-250nA", [f])])
+    assert g[0] and g[0][0] == "Vin=-250nA", g
+    assert "Supply voltage" in more_alikes("Supplyvoltage") and "ab" in more_alikes("a b")
+    assert "Part number" in more_alikes("Part nurnber") and "modern" in more_alikes("rnodern")
+    assert "Supply voltage" in more_alikes("SuppIy voItage") and "Rise time" in more_alikes("Rlse tlme")
+    sup = render_all(br, [("Supply voltage", f, ((255, 255, 255), (0, 0, 0)))], [5])[0][0]
+    assert verify(br, [(sup, "SuppIy voItage", [f])])[0][0] == "Supply voltage"  # second round
     for x, y in [("혻", "흓"), ("톩", "툙"), ("홂", "흚"), ("µ", "μ"), ("I", "l")]:  # twins found by a full scan
         assert y in look_alikes(x) and x in look_alikes(y), (x, y)
     print("PASS browser_check", res)

@@ -50,6 +50,7 @@ class TableGrid:
     rows: List[List[CellBox]]  # data rows only, shape [num_data_rows][num_cols]
     header_rows: List[List[CellBox]] = field(default_factory=list)
     review: Dict[Tuple[int, int], str] = field(default_factory=dict)  # (data row, col) -> why it needs review
+    two_col_borderless: bool = False  # may still be a sidebar beside body text: checked once the text is read
 
 
 def _cluster_indices(idx: np.ndarray, max_gap: int = 2) -> List[int]:
@@ -112,6 +113,12 @@ def normalize_cleartype_rgb(inner_rgb: np.ndarray) -> Tuple[np.ndarray, Tuple[fl
     colored_ink_mask = (ch_max > 0.60) & ((ch_max - ch_min) > 0.45)
     if colored_ink_mask.sum() > 15 and (ch_min > 0.50).sum() < 3:
         ink_rgb = np.repeat(ch_max[:, :, None], 3, axis=2)
+
+    # grey text (#555 on a web page): no pixel reaches full ink. A stroke pixel the text covers fully has the text
+    # colour, so coverage = ink / that pixel's ink. Black text (core ~1) and empty cells (core < 0.3) are unchanged.
+    core = float(ink_rgb.mean(axis=2).max()) if ink_rgb.size else 0.0
+    if 0.3 < core < 0.8:
+        ink_rgb = np.clip(ink_rgb / core, 0.0, 1.0)
 
     return ink_rgb, (float(bg_rgb[0]), float(bg_rgb[1]), float(bg_rgb[2]))
 
@@ -636,6 +643,17 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
                     (~line_blank[k][x0 : x0 + a]).any() and (~line_blank[k][x0 + b : x1]).any() for k in ks) >= 2:
                 (sure if b - a >= sure_gap else narrow).append(int(x0 + (a + b) // 2))
     wide = set(seps) | set(sure)
+    # a narrow band with text on its right in every line but the top one, whose text is only on its left: a word
+    # space in the first column's entries ('항목' over '전원 전압'). Not split; that column goes to review
+    spaces = []
+    for x in narrow:
+        bounds = sorted(seps + sure + narrow)
+        lo = max([left] + [v for v in bounds if v < x])
+        hi = min([right] + [v for v in bounds if v > x])
+        top = ink[sel[0][0] : sel[0][1]]
+        if top[:, lo + 1 : x].any() and not top[:, x:hi].any() and all(ink[a:b, x:hi].any() for a, b in sel[1:]):
+            spaces.append(x)
+    narrow = [x for x in narrow if x not in spaces]
     seps = sorted(seps + sure + narrow)
     v_lines = [left] + seps + [right]
     ncols = len(v_lines) - 1
@@ -700,6 +718,7 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
     h_lines, v_lines = [int(v) for v in h_lines], [int(v) for v in v_lines]
     # a grey window background is not a header fill
     grid = _build_table_grid(rgb, h_lines, v_lines, check_clipped=False, header_fill=bg >= 244)
+    grid.two_col_borderless = two_col
     data_row_at = {row[0].y0: ri for ri, row in enumerate(grid.rows) if row}
     for r, grp in enumerate(groups):
         ri = data_row_at.get(h_lines[r])
@@ -707,6 +726,8 @@ def _detect_borderless_table(rgb: np.ndarray) -> Optional[TableGrid]:
             continue
         for c in range(unsure_from, ncols):  # empty ones too: an empty cell may stand where a shifted one belongs
             grid.review[(ri, c)] = "narrow_column_gap"
+        for x in spaces:  # read as one cell across a word space: it could still be a column with an empty header
+            grid.review[(ri, max(c for c in range(ncols) if v_lines[c] < x))] = "narrow_column_gap"
         for t in grp:  # this line is split at a gap narrower than a column gap: maybe a word space
             for sp in narrow_at[t]:
                 grid.review[(ri, sp)] = grid.review[(ri, sp + 1)] = "narrow_column_gap"

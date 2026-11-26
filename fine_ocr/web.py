@@ -26,7 +26,7 @@ from .exporter import export_results
 from .font_backend import HAS_WIN32, enumerate_system_fonts
 from .font_detector import _measure_font_height_for_target, build_auto_decoder_for_grid, estimate_font_heights_and_script
 from .glyph_bank import GlyphBank, MultiFontBank
-from .grid_detector import CellBox, TableGrid, TextLineStrip, detect_tables
+from .grid_detector import CellBox, TableGrid, TextLineStrip, detect_tables, split_cell_lines
 from . import browser_check
 from .line_decoder import DecodeResult, LineDecoder, MultiFontDecoder, _merge_line_results, refine_with_document_glyphs
 from .page_text import SHAPE_NCC as SHAPE_NCC_TEXT, raster_blocks
@@ -411,7 +411,44 @@ def _read_page_text(job: ExtractionJob, raster_pages: Dict[int, np.ndarray], dec
             job.page_blocks[pn] = []
 
 
+def _continued_sentences(rows: List[List[str]]) -> bool:
+    """Second-column lines that run on into the next ('... peak current of' / 'several amperes'): wrapped body
+    text, not one value per row (a value starts its row, 'Pull EN high ...')."""
+    t = [r[-1].strip() for r in rows if r and r[-1].strip()]
+    runs_on = sum(a[-1] not in ".!?:;)" and b[0].islower() for a, b in zip(t, t[1:]))
+    return len(t) >= 3 and 2 * runs_on >= len(t) - 1
+
+
 GDI_EXACT_MAE = 0.01
+EDGE_SAMPLE_PHASES = (0, 21, 43)  # three samples per glyph: add_document_phases needs >= 3
+
+
+def _edge_learned_decoder(browser: str, dec: MultiFontDecoder, fonts, colours) -> Optional[MultiFontDecoder]:
+    """The table's decoders with every glyph also drawn by Edge in the fitted fonts (learned like the document's
+    own pixels; the drawn text is known, so I l | are learned too - twins stay ambiguous and Edge finds both). GDI templates misread browser text ('4.5' -> '4.6'); only the search improves,
+    a reading it finds is confirmed by the Edge re-draw alone."""
+    rebuilt, learned = [], False
+    for d in [dec.primary] + dec.fallbacks:
+        bank = d.bank
+        mine = [f for f in fonts if f[0] == bank.font_face and (f[1] >= 600) == (bank.font_weight >= 600)]
+        chars = sorted(c for c in bank.templates if c.isprintable() and not c.isspace() and ord(c) < 0x1100)
+        if mine and chars:
+            lines = [" ".join(chars[i : i + 12]) for i in range(0, len(chars), 12)]
+            drawn = browser_check.render_all(browser, [(t, mine[0], colours) for t in lines], EDGE_SAMPLE_PHASES)
+            pairs = []
+            for t, row in zip(lines, drawn):
+                for crop in row:
+                    strips, _ = split_cell_lines(np.clip(crop, 0, 255).astype(np.uint8))
+                    if len(strips) == 1:
+                        pairs.append((strips[0].ink_rgb, t, ""))
+            got = bank.add_document_phases(pairs, exclude="", min_match_ncc=0.72) if pairs else {}
+            if os.environ.get("EDGE_LEARN_DEBUG"):
+                print("EDGE_LEARN", bank.profile_name, mine[0], len(pairs), "pairs", len(got), "of", len(chars), sorted(set(chars) - set(got)))
+            if got:
+                learned = True
+                d = LineDecoder(bank, hangul_bank=d.hangul_bank, require_calibrated=d.require_calibrated)
+        rebuilt.append(d)
+    return MultiFontDecoder(rebuilt[0], fallbacks=rebuilt[1:]) if learned else None
 
 
 def _browser_cell(text: str) -> bool:
@@ -445,10 +482,15 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
         banks = [d.bank for d in [tbl.decoder.primary] + tbl.decoder.fallbacks]
         keys = list(dict.fromkeys((b.font_face, b.font_weight, abs(b.font_height)) for b in banks))[:3]
         plan.append((tbl, keys[0], todo))
-        calib = sorted(cand, key=lambda rc: (not tbl.verified[rc[0]][rc[1]], -len(tbl.rows[rc[0]][rc[1]])))[:4]
+        ranked = sorted(cand, key=lambda rc: (not tbl.verified[rc[0]][rc[1]], -len(tbl.rows[rc[0]][rc[1]])))
+        calib = []  # one cell per row first, the top row among them: a bold header fits only the bold font
+        for rc in [rc for rc in ranked if rc[0] == min(r for r, _ in cand)][:1] + ranked + ranked:
+            if len(calib) < 4 and rc not in calib and (rc[0] not in {r for r, _ in calib} or len(calib) >= len({r for r, _ in cand})):
+                calib.append(rc)
         if keys[0] not in groups:
             groups[keys[0]] = (
-                [f for k in keys for f in browser_check.font_candidates(*k)],
+                # the other weight too: a bold header the GDI search read with the regular font
+                list(dict.fromkeys(f for k in keys + [(keys[0][0], 1100 - keys[0][1], keys[0][2])] for f in browser_check.font_candidates(*k))),
                 [(c.astype(np.int16), tbl.rows[ri][ci].strip()) for ri, ci in calib if (c := _text_crop(tbl, ri, ci)) is not None],
             )
     if not plan or job.cancel_event.is_set():
@@ -456,6 +498,23 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
     job.message = "브라우저 화면 글자 재확인 중..."
     try:
         fitted = browser_check.fit_fonts(browser, groups)
+        learned: Dict[int, Optional[MultiFontDecoder]] = {}
+        for tbl, key, todo in plan:
+            review = {(ri, ci) for ri, ci in todo if not tbl.verified[ri][ci]}
+            if not fitted[key] or not review or job.cancel_event.is_set():
+                continue
+            if id(tbl.decoder) not in learned:
+                ref = next((c for rc in todo if (c := _text_crop(tbl, *rc)) is not None), None)
+                colours = (browser_check.background(ref.astype(np.int16)), browser_check.text_colour(ref.astype(np.int16)))
+                learned[id(tbl.decoder)] = _edge_learned_decoder(browser, tbl.decoder, fitted[key], colours)
+            dec2 = learned[id(tbl.decoder)]
+            if dec2 is None:
+                continue
+            rows2, details2 = dec2.decode_table(tbl.grid, keep_audit_canvases=False, only_cells=review)
+            for ri, ci in review:
+                d = details2[ri][ci]
+                if d is not None and rows2[ri][ci].strip() and not tbl.verified[ri][ci]:
+                    tbl.rows[ri][ci] = rows2[ri][ci]  # a reading to re-draw; stays in review unless Edge reproduces it
         cells, where = [], []
         for tbl, key, todo in plan:
             for ri, ci in todo:
@@ -613,6 +672,8 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             full_res = _decode_with(decoders[chosen][0], grid)
                     cur_dec = chosen
                     rows, details, tbl_log = full_res
+                    if grid.two_col_borderless and _continued_sentences(rows):
+                        continue  # body text beside a menu, not a table: left to the page text
                     if _mostly_verified(details):
                         good_decoders.add(cur_dec)
                     if _fit_ratio(details) < FRESH_DETECTION_BELOW:
