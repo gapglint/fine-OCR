@@ -544,6 +544,20 @@ class LineDecoder:
                     if margin < 0.25 or twins:
                         low_margins.append(f"I/l@{idx}(margin={margin:.2f})")
 
+        # '1' against a bare stem: the wider '1' can stand for 'l' plus the word space after it (Times New Roman
+        # browser text: 'hBk7l = ' passed as 'hBk71= '). If the other reading passes the gates too, nothing picks one
+        for idx in range(len(pls)):
+            ch = pls[idx].char
+            for alt in ("lI|" if ch == "1" else "1" if ch in "Il|" else ""):
+                cand = self._best_variant_at(canvas_rgb, alt, pls[idx].x0 - 1, pls[idx].x0 + pls[idx].width)
+                if cand is None:
+                    continue
+                alt_pls = list(pls)
+                alt_pls[idx] = cand[1]
+                if self._evaluate_zero_trust(canvas_rgb, alt_pls, [])[6]:
+                    low_margins.append(f"{ch}/{alt}@{idx}")
+                    break
+
         return pls, low_margins
 
     def _assemble_text(self, placements: List[GlyphPlacement]) -> str:

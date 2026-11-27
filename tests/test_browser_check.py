@@ -2,6 +2,7 @@
 
 The capture is made here by headless Edge (it matches a windowed Edge capture on the same PC to <= 6 levels).
 Skipped when no Edge / Chrome is installed."""
+import html
 import os
 import subprocess
 import sys
@@ -71,7 +72,26 @@ def main():
     wrong = [t for t, v in cells if v and t not in truth]
     assert not wrong, f"Segoe UI capture in a PDF: wrong cells confirmed: {wrong}"
     print(f"Segoe UI capture (other contrast) in a PDF: verified {sum(v for _, v in cells)} of {len(cells)}")
+    times_new_roman(browser, d)
     print("PASS")
+
+
+def times_new_roman(browser, d):
+    """Times New Roman capture: 'hBk7l = ' passed as 'hBk71= ' without the browser check."""
+    # without the browser check the wider '1' stood for 'l' plus the word space ('hBk7l = ' passed as 'hBk71= ')
+    tnr = [['n4fXzoNh', 'OX.T0aBY PKe8blCgT', '2C', '624.61'], ['BX5,U = 49.21%', 'hBk7l = 19.94%', 'I,dW6;f.', 'cg9'],
+           ['858.4', 'l23dV| Ha4mKft7', '-94', 'kxvpF'], ['_Pw', 'I6', '242.5', ':R |92N'],
+           [';4;a43 vGuyA2lO', 'XT1Tru', 'Pw = 29.32V', 'EuV V-r15Y'], [',gPm = 15.79V', 'oY = 24.32%', '917.19', '4wC0b_Pe7 = 19.87V']]
+    body = "".join("<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>" for r in tnr)
+    hp = os.path.join(d, "tnr.html")
+    open(hp, "w", encoding="utf-8").write(
+        '<!doctype html><meta charset="utf-8"><style>body{margin:16px;background:#fff;color:#000}table{border-collapse:collapse}'
+        f"td{{border:1px solid #000;padding:3px 8px;font:14px 'Times New Roman';white-space:pre}}</style><table>{body}</table>")
+    png = os.path.join(d, "tnr.png")
+    subprocess.run([browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
+                    f"--user-data-dir={os.path.join(d, 'prof3')}", f"--screenshot={png}", "--window-size=900,420",
+                    "file:///" + hp.replace("\\", "/")], capture_output=True, timeout=120)
+    run(d, png, {c for r in tnr for c in r}, "Times New Roman")
 
 
 def as_pdf(png, kind):

@@ -11,7 +11,10 @@ import html
 import itertools
 import os
 import shutil
+import atexit
+import queue
 import subprocess
+import threading
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Sequence, Tuple, Union
@@ -27,6 +30,8 @@ SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)  # Windows display scaling
 MAX_PAGE_PX = 7000  # screenshot height limit per launch (device px)
 MAX_PAGE_AREA = 24e6  # and pixel count
 LAUNCH_TIMEOUT_S = 60
+# parallel Edge launches; FINE_OCR_EDGE_JOBS lowers it (a test suite next to other work, a slow PC)
+EDGE_JOBS = max(1, int(os.environ.get("FINE_OCR_EDGE_JOBS") or max(2, min(6, (os.cpu_count() or 4) // 2))))
 CONFUSABLE = [
     "Il1|i!j", "O0oDQ", "S5s", "B83", "Z2z", "G6C", "gq9", "uvμµ", "nh", "ceo", ".,·", "-–—−_~",
     "'’`‘", "\"“”", ":;", "x×X", "°ºo", "([{", ")]}", "/\\|", "rt", "fr", "EF", "PR", "MN", "VW",
@@ -135,7 +140,7 @@ def _width_css(text: str, px: float) -> int:
 
 
 def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequence[int], scale: float, tag: str,
-                 flags: Sequence[str] = ()):
+                 flags: Sequence[str] = (), profile: Optional[str] = None):
     """Draw every item once per phase, phases side by side. Returns [item][phase] device-pixel crops."""
     px = max(f[2] for _, f, _ in items)
     rh = int(px * 1.8) + 8  # css row height
@@ -161,7 +166,7 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
          "--proxy-server=127.0.0.1:9", "--host-resolver-rules=MAP * ~NOTFOUND", "--disable-component-update",
          "--disable-domain-reliability", "--no-pings", "--disable-client-side-phishing-detection",
          "--disable-features=msSmartScreenProtection,OptimizationHints,Translate,MediaRouter,AutofillServerCommunication",
-         *flags, f"--force-device-scale-factor={scale}", f"--user-data-dir={os.path.join(work, 'profile_' + tag)}",
+         *flags, f"--force-device-scale-factor={scale}", f"--user-data-dir={profile or os.path.join(work, 'profile_' + tag)}",
          f"--screenshot={out}", f"--window-size={max(400, len(phases) * cw)},{max(300, len(items) * rh)}", "file:///" + hp.replace("\\", "/")],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -170,6 +175,8 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
     except subprocess.TimeoutExpired:  # a hung browser: end it with its child processes; these items match nothing
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if profile:  # a killed browser can leave its profile locked: the next launch of this slot starts afresh
+            shutil.rmtree(profile, ignore_errors=True)
     if not os.path.exists(out):
         return [[np.zeros((1, 1, 3), np.int16)] * len(phases) for _ in items]
     img = np.asarray(Image.open(out).convert("RGB")).astype(np.int16)
@@ -178,6 +185,25 @@ def _render_page(browser: str, work: str, items: Sequence[Item], phases: Sequenc
          for j in range(len(phases))]
         for i in range(len(items))
     ]
+
+
+_slots: Optional["queue.Queue[str]"] = None
+_slots_lock = threading.Lock()
+
+
+def _profile_slots() -> "queue.Queue[str]":
+    """EDGE_JOBS browser profiles for the whole process, each used by one launch at a time: a new profile per launch
+    costs a first-run setup (~15 child processes, files the virus scanner reads), and calls running side by side
+    share the limit."""
+    global _slots
+    with _slots_lock:
+        if _slots is None:
+            d = tempfile.mkdtemp(prefix=f"fine_ocr_web_{os.getpid()}_edge_profiles_")  # pid: see web.remove_stale_temp_dirs
+            atexit.register(shutil.rmtree, d, True)
+            _slots = queue.Queue()
+            for k in range(EDGE_JOBS):
+                _slots.put(os.path.join(d, f"s{k}"))
+        return _slots
 
 
 def render_all(browser: str, items: Sequence[Item], phases: Sequence[int], consume=None) -> List[List[np.ndarray]]:
@@ -205,16 +231,22 @@ def render_all(browser: str, items: Sequence[Item], phases: Sequence[int], consu
                 jobs.append((scale, lk, idx[j : j + n]))
                 j += n
         out: List[List[np.ndarray]] = [[] for _ in items]
+        slots = _profile_slots()
 
         def run(n):
             scale, lk, idx = jobs[n]
-            for i, crops in zip(idx, _render_page(browser, work, [items[i] for i in idx], phases, scale, f"p{n}", LOOKS[lk])):
+            prof = slots.get()
+            try:
+                pages = _render_page(browser, work, [items[i] for i in idx], phases, scale, f"p{n}", LOOKS[lk], prof)
+            finally:
+                slots.put(prof)
+            for i, crops in zip(idx, pages):
                 if consume is None:
                     out[i] = crops
                 else:
                     consume(i, crops)
 
-        with ThreadPoolExecutor(max_workers=max(2, min(6, (os.cpu_count() or 4) // 2))) as ex:
+        with ThreadPoolExecutor(max_workers=EDGE_JOBS) as ex:
             list(ex.map(run, range(len(jobs))))
         return out
     finally:
