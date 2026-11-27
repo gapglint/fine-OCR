@@ -56,6 +56,7 @@ class DecodeResult:
 
 SMALL_PUNCT = ".,'`’‘"
 PUNCT_RESIDUAL_GATE = 0.35
+PIXEL_EXACT_MAE = 0.01  # worst glyph MAE of a pixel-exact match (GDI captures: <= 0.002); web.GDI_EXACT_MAE alike
 
 
 @dataclass
@@ -544,8 +545,25 @@ class LineDecoder:
                     if margin < 0.25 or twins:
                         low_margins.append(f"I/l@{idx}(margin={margin:.2f})")
 
+        # Look-alike readings below: if the other reading passes the gates too, nothing picks one. Nor does it when
+        # this reading matched only approximately (browser text, another size: no glyph pixel-exact) and the other
+        # one explains all the ink, failing on glyph shape alone: the shape fit is what is approximate there
+        # (Calibri 15 px read at 14 px: true 'm' NCC 0.936, wrong 'rn' passed; the GT document's alternatives all
+        # leave ink unexplained)
+        approx = []
+
+        def ambiguous(alt_pls):
+            r = self._evaluate_zero_trust(canvas_rgb, alt_pls, [])
+            if r[6]:
+                return True
+            if not all(x.split("=")[0] in ("worst_char_ncc", "worst_char_mae") for x in r[7]):
+                return False
+            if not approx:
+                approx.append(self._evaluate_zero_trust(canvas_rgb, pls, [])[3] > PIXEL_EXACT_MAE)
+            return approx[0]
+
         # '1' against a bare stem: the wider '1' can stand for 'l' plus the word space after it (Times New Roman
-        # browser text: 'hBk7l = ' passed as 'hBk71= '). If the other reading passes the gates too, nothing picks one
+        # browser text: 'hBk7l = ' passed as 'hBk71= ')
         for idx in range(len(pls)):
             ch = pls[idx].char
             for alt in ("lI|" if ch == "1" else "1" if ch in "Il|" else ""):
@@ -554,9 +572,37 @@ class LineDecoder:
                     continue
                 alt_pls = list(pls)
                 alt_pls[idx] = cand[1]
-                if self._evaluate_zero_trust(canvas_rgb, alt_pls, [])[6]:
+                if self._evaluate_zero_trust(canvas_rgb, alt_pls, [])[6]:  # shape-only misses: see ambiguous()
                     low_margins.append(f"{ch}/{alt}@{idx}")
                     break
+
+        # the pair merges both ways ('rn' <-> 'm', 'vv' <-> 'w', ...)
+        for idx in range(len(pls)):
+            if pls[idx].is_hangul:
+                continue
+            alt_pls = None
+            pair = (pls[idx].char, pls[idx + 1].char) if idx + 1 < len(pls) else None
+            if pair in merge_rules and not pls[idx + 1].is_hangul:
+                cand = self._best_variant_at(canvas_rgb, merge_rules[pair], pls[idx].x0 - 2, pls[idx].x0 + 2)
+                if cand is not None:
+                    alt_pls = pls[:idx] + [cand[1]] + pls[idx + 2 :]
+            for (a, b), m in merge_rules.items():
+                if alt_pls is None and pls[idx].char == m:
+                    ca = self._best_variant_at(canvas_rgb, a, pls[idx].x0 - 1, pls[idx].x0 + 2)
+                    if ca is None:
+                        continue
+                    end = ca[1].x0 + ca[1].width
+                    cb = self._best_variant_at(canvas_rgb, b, end - 2, end + 2)
+                    if cb is not None:
+                        alt_pls = pls[:idx] + [ca[1], cb[1]] + pls[idx + 1 :]
+                        # split: the gates alone ('m' -> 'rn' misses on shape only on the GT document's 'mA')
+                        if self._evaluate_zero_trust(canvas_rgb, alt_pls, [])[6]:
+                            low_margins.append(f"{m}~split@{idx}")
+                            break
+                        alt_pls = None
+                    continue
+            if alt_pls is not None and pair in merge_rules and ambiguous(alt_pls):
+                low_margins.append(f"{pls[idx].char}~merge@{idx}")
 
         return pls, low_margins
 
