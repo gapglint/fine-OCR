@@ -491,11 +491,10 @@ def _recheck_with_gdi_redraw(job: ExtractionJob) -> None:
         if tbl.grid is None or tbl.decoder is None or tbl.font_fit < NO_FONT_BELOW or job.cancel_event.is_set():
             continue
         banks = [d.bank for d in [tbl.decoder.primary] + tbl.decoder.fallbacks]
-        shot = os.path.splitext(job.file_path)[1].lower() in IMAGE_EXTS
         for ri, row in enumerate(tbl.rows):
             for ci, text in enumerate(row):
                 # verified cells too when _demote_close_twins would send them back (I l | matched only closely)
-                twin = shot and tbl.worst_char_mae[ri][ci] > GDI_EXACT_MAE and any(c in text for c in TWIN_STROKES)
+                twin = tbl.worst_char_mae[ri][ci] > GDI_EXACT_MAE and any(c in text for c in TWIN_STROKES)
                 if (tbl.verified[ri][ci] and not twin) or not text.strip() or "[?]" in text:
                     continue
                 cell = tbl.grid.rows[ri][ci]
@@ -727,11 +726,8 @@ def _demote_close_twins(job: ExtractionJob) -> None:
     """A glyph match that is only close (worst MAE above a pixel-exact GDI match: text drawn by a browser, or by
     another PC with other ClearType settings) cannot tell I from l: 'IQ' passed as 'lQ' on a capture whose
     ClearType contrast differed and that this PC's Edge therefore could not re-draw. Such cells with I, l or |
-    are proven only by a re-draw (GDI exact or browser); otherwise they go to review. Screenshots only: images in
-    a PDF are resampled (never pixel exact) and the document's own glyphs already tell I from l there (44 correct
-    cells went to review on a 19-page PDF)."""
-    if os.path.splitext(job.file_path)[1].lower() not in IMAGE_EXTS:
-        return
+    are proven only by a re-draw (GDI exact or browser); otherwise they go to review. Every raster page, a PDF's
+    too: a capture pasted into a PDF keeps its pixels ('lQ' passed there while the same PNG was safe)."""
     for tbl in job.tables:
         if tbl.grid is None:
             continue

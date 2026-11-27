@@ -40,7 +40,52 @@ def main():
                         f"--user-data-dir={os.path.join(d, 'prof')}", f"--screenshot={png}", "--window-size=700,220",
                         "file:///" + hp.replace("\\", "/")], capture_output=True, timeout=120)
         run(d, png, truth, name)
+        # the same capture pasted 1:1 into a PDF (pixels kept: 'IQ' -> 'lQ' passed there while the PNG was safe),
+        # and as a JPEG inside a PDF: never a wrong cell confirmed
+        for kind in ("png", "jpeg"):
+            pdf = as_pdf(png, kind)
+            job = web.ExtractionJob(job_id="p", filename="t.pdf", temp_dir=d, file_path=pdf, page_spec="1", mode="auto", bank_path=None)
+            web._run_job_thread(job)
+            assert job.status == "done", job.error
+            cells = [(t.strip(), v) for tbl in job.tables for row, vr in zip(tbl.rows, tbl.verified) for t, v in zip(row, vr) if t.strip()]
+            wrong = [t for t, v in cells if v and t not in truth]
+            assert not wrong, f"{name} in a PDF ({kind}): wrong cells confirmed: {wrong}"
+            print(f"{name} in a PDF ({kind}): verified {sum(v for _, v in cells)} of {len(truth)}")
+    # the capture that let 'lQ' and 'lnput offset' through inside a PDF: a borderless Segoe UI table, other contrast
+    spec = [["Parameter", "Symbol", "Min", "Typ", "Max", "Unit"], ["Supply voltage", "VDD", "4.5", "5.0", "5.5", "V"],
+            ["Quiescent current", "IQ", "0.8", "1.2", "1.9", "mA"], ["Rise time", "tR", "-", "12.5", "20", "ns"],
+            ["Input offset", "VOS", "-0.35", "0.01", "0.35", "mV"], ["Gate threshold", "VTH", "1.0", "1.6", "2.4", "V"]]
+    body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in spec)
+    open(hp, "w", encoding="utf-8").write(
+        '<!doctype html><meta charset="utf-8"><style>body{margin:24px;background:#fff;color:#111;font:14px Segoe UI}'
+        f"table{{border-collapse:collapse}}td{{padding:4px 18px 4px 0}}</style><table>{body}</table>")
+    png = os.path.join(d, "spec.png")
+    subprocess.run([browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--text-contrast=50",
+                    f"--user-data-dir={os.path.join(d, 'prof2')}", f"--screenshot={png}", "--window-size=900,260",
+                    "file:///" + hp.replace("\\", "/")], capture_output=True, timeout=120)
+    job = web.ExtractionJob(job_id="s", filename="t.pdf", temp_dir=d, file_path=as_pdf(png, "png"), page_spec="1", mode="auto", bank_path=None)
+    web._run_job_thread(job)
+    assert job.status == "done", job.error
+    truth = {c for r in spec for c in r}
+    cells = [(t.strip(), v) for tbl in job.tables for row, vr in zip(tbl.rows, tbl.verified) for t, v in zip(row, vr) if t.strip()]
+    wrong = [t for t, v in cells if v and t not in truth]
+    assert not wrong, f"Segoe UI capture in a PDF: wrong cells confirmed: {wrong}"
+    print(f"Segoe UI capture (other contrast) in a PDF: verified {sum(v for _, v in cells)} of {len(cells)}")
     print("PASS")
+
+
+def as_pdf(png, kind):
+    import pymupdf
+    from PIL import Image
+    im = Image.open(png).convert("RGB")
+    src = png[:-4] + "." + kind
+    im.save(src, quality=90) if kind == "jpeg" else im.save(src)
+    doc = pymupdf.open()
+    page = doc.new_page(width=im.width * 0.75, height=im.height * 0.75)
+    page.insert_image(page.rect, filename=src)
+    out = png[:-4] + f"_{kind}.pdf"
+    doc.save(out)
+    return out
 
 
 def run(d, png, truth, name):
