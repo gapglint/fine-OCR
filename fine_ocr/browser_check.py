@@ -422,21 +422,21 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
             sized.setdefault(key, {}).setdefault(pairs[n][1][1], set()).add(cell)
 
     render_all(browser, [it for _, it in pairs], PROBE, probe)
+    # each sized cell in turn leads the fit (a misread one fits no look); keys fit independently, so all leads share
+    # one set of launches (one per look: launches, not items, cost the time) and the earliest lead that fits wins
+    tries = {}
+    for k, fs in sized.items():
+        good = sorted(set().union(*fs.values()))
+        # no colour fringe: grayscale smoothing only; a fringe: ClearType looks only
+        gray = no_fringe([c for c, _ in groups[k][1]])
+        fonts = [tuple(f[:4]) + (lk,) for f in fs for lk in LOOKS if lk and (lk == "gray") == gray]
+        for rnd, lead in enumerate(good[:len(LOOK_LEADS)]):
+            tries[(k, rnd)] = (fonts, [groups[k][1][lead]] + [c for n, c in enumerate(groups[k][1]) if n != lead])
+    fits = fit_fonts(browser, tries) if tries else {}
     out: Dict[tuple, List[Font]] = {}
-    for rnd in range(len(LOOK_LEADS)):  # each sized cell in turn leads the fit (a misread one fits no look)
-        tries = {}
-        for k, fs in sized.items():
-            good = sorted(set().union(*fs.values()))
-            if k in out or rnd >= len(good):
-                continue
-            lead = good[rnd]
-            cells = [groups[k][1][lead]] + [c for n, c in enumerate(groups[k][1]) if n != lead]
-            # no colour fringe: grayscale smoothing only; a fringe: ClearType looks only (19 looks cost ~7 min)
-            gray = no_fringe([c for c, _ in groups[k][1]])
-            tries[k] = ([tuple(f[:4]) + (lk,) for f in fs for lk in LOOKS if lk and (lk == "gray") == gray], cells)
-        if not tries:
-            break
-        out.update({k: v for k, v in fit_fonts(browser, tries).items() if v})
+    for (k, rnd) in sorted(tries, key=lambda t: t[1]):
+        if fits[(k, rnd)] and k not in out:
+            out[k] = fits[(k, rnd)]
     return out
 
 

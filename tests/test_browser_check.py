@@ -52,6 +52,8 @@ def main():
             wrong = [t for t, v in cells if v and t not in truth]
             assert not wrong, f"{name} in a PDF ({kind}): wrong cells confirmed: {wrong}"
             print(f"{name} in a PDF ({kind}): verified {sum(v for _, v in cells)} of {len(truth)}")
+            if kind == "png":  # the pixels are kept: the look search and the grayscale pass run on PDF pages too (1 / 0 till 0.3.21)
+                assert sum(v for _, v in cells) >= 12, f"{name} in a PDF: only {sum(v for _, v in cells)} verified"
     # the capture that let 'lQ' and 'lnput offset' through inside a PDF: a borderless Segoe UI table, other contrast
     spec = [["Parameter", "Symbol", "Min", "Typ", "Max", "Unit"], ["Supply voltage", "VDD", "4.5", "5.0", "5.5", "V"],
             ["Quiescent current", "IQ", "0.8", "1.2", "1.9", "mA"], ["Rise time", "tR", "-", "12.5", "20", "ns"],

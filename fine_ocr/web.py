@@ -31,7 +31,7 @@ from . import browser_check
 from .line_decoder import DecodeResult, LineDecoder, MultiFontDecoder, _merge_line_results, refine_with_document_glyphs
 from .page_text import SHAPE_NCC as SHAPE_NCC_TEXT, raster_blocks
 from .structure import region_lines, table_regions
-from .pdf_loader import IMAGE_EXTS, PDFImageLoader, list_pdf_fonts, unmapped_text_reason
+from .pdf_loader import PDFImageLoader, list_pdf_fonts, unmapped_text_reason
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 DATA_DIR = os.path.abspath("data")
@@ -576,9 +576,8 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
                  if tbl.verified[r][c] and len(tbl.rows[r][c].strip()) >= 3]  # a '-' or 'V' can match exactly anyway
             return sum(v) / len(v) if v else 0.0
 
-        # screenshots only for now: what the look search costs and frees on images inside a PDF is not yet measured
-        shot = os.path.splitext(job.file_path)[1].lower() in IMAGE_EXTS
-        other_pc = {k: groups[k] for k in groups if shot and not fitted[k] and exact_share(k) < 0.5}
+        # PDF pages too: a capture pasted into a PDF keeps its pixels (another PC's capture: 1 -> 14 of 16 confirmed)
+        other_pc = {k: groups[k] for k in groups if not fitted[k] and exact_share(k) < 0.5}
         if other_pc and not job.cancel_event.is_set():
             # GDI scores sibling families alike ('Segoe UI Historic' for Segoe UI): the installed shorter names too
             installed = set(enumerate_system_fonts())
@@ -644,8 +643,6 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
     score still ranks the right font first: the top fonts are each drawn by Edge in grayscale, their glyphs read the
     cells, and a reading is confirmed by the Edge re-draw alone (the usual unique-match rule). The font that
     confirms most cells is kept. Latin text only."""
-    if os.path.splitext(job.file_path)[1].lower() not in IMAGE_EXTS:
-        return
     tables = [t for t in job.tables if t.grid is not None and t.font_fit < NO_FONT_BELOW and t.cell_bboxes is not None]
     browser = browser_check.find_browser() if tables else None
     if browser is None:
