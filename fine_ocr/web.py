@@ -576,7 +576,7 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
                  if tbl.verified[r][c] and len(tbl.rows[r][c].strip()) >= 3]  # a '-' or 'V' can match exactly anyway
             return sum(v) / len(v) if v else 0.0
 
-        # screenshots only: images in a PDF (resampled, ~6 min of look fits on a 19-page PDF) only lose confirmations
+        # screenshots only for now: what the look search costs and frees on images inside a PDF is not yet measured
         shot = os.path.splitext(job.file_path)[1].lower() in IMAGE_EXTS
         other_pc = {k: groups[k] for k in groups if shot and not fitted[k] and exact_share(k) < 0.5}
         if other_pc and not job.cancel_event.is_set():
