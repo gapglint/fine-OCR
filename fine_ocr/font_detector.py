@@ -502,7 +502,10 @@ def _auto_detect_font(
             # line scores every font 0.5 and tells nothing: then every candidate is tried, in priority order.
             ranked_ko.sort(key=lambda t: t[0], reverse=True)
             informative = any(t[0] != 0.5 for t in ranked_ko)
-            for _, face, weight, best_fh in ranked_ko[:4] if informative else ranked_ko:
+            # the top 4, and every font close to the top: a weak probe ranks fonts within a few hundredths (12 px
+            # Edge-drawn Malgun Gothic 5th at 0.32 behind 0.38 - its full score was the best, 0.98)
+            near = [t for t in ranked_ko if ranked_ko and t[0] >= ranked_ko[0][0] - 0.1]
+            for _, face, weight, best_fh in (ranked_ko[:max(4, len(near))] if informative else ranked_ko):
                 fh_cands = _measure_font_height_for_target(face, weight, obs_h, use_hangul=True)
                 # Test ALL 3 candidate heights (e.g. [-19, -20, -18]) so exact height is never sliced off!
                 for fh in sorted(set([best_fh] + fh_cands), key=lambda v: abs(v - best_fh))[:3]:

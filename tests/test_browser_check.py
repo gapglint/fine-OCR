@@ -92,6 +92,10 @@ HELDOUT = [  # tables of the held-out sweep that let a wrong cell through withou
                               ['녜챙특담', '윙탔굴켄깝', '980.54 려툐뱐', '493.50'], ['옰치삣헹', '퍄훠뫄', 'DVUrR 짝엥갊핍', '벙룝 뇝혭뺄'],
                               ['fb', '빈삠닻른 렐랐', '샅쇽췰 446', '쩝립뻘닸'], ['s1Hbtb 랖쳰', '패쵸밧 졍쐰', '됴뭍꺌슷 쌀숫', '듄걘훔급']],
      ["--disable-lcd-text"]),
+    # the font probe ranked Malgun Gothic 5th (all fonts within 0.06) and only the top 4 were scored: 나눔고딕 Bold, 0 of 24
+    ("12px 'Malgun Gothic'", [['쿱띄놜끅곪', '꾑밝펍픕 닦뽀뮐', 'xrnz', '704.6 쟘튈븟루'], ['헷쉔', '8zRrGH', '별슨뻬 fc', '208.92 671'],
+                              ['천샴륫', '횬메쑵늠 x02', '솰치괵', '셧씀'], ['뜨즛냑쇨', 'kvE1', '울깨', '솩흽뉜챤 shddd'],
+                              ['깃헤탠', '동푠', '350 챙즛탰', '븝쭁뮷톡릴'], ['붐폣묜벱', 'AdA 김텁쟐뇰쭸', 'nBy5N4', 's46xBF x3']]),
 ]
 
 
