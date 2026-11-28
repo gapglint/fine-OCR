@@ -568,16 +568,16 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
     job.message = "브라우저 화면 글자 재확인 중..."
     try:
         fitted = browser_check.fit_fonts(browser, groups)
-        # no fit, and GDI matched few of its verified cells exactly (a GDI capture: nearly all, a '-' or '1' of browser
-        # text: some): browser text from another PC, with other ClearType settings
+        # no fit, and GDI matched few readable cells exactly (GDI captures 0.55 - 1, browser text 0 - 0.05; a share of
+        # the verified cells alone read 1.0 when one exact cell was all that passed): browser text from another PC
         def exact_share(k):
-            v = [tbl.worst_char_mae[r][c] <= GDI_EXACT_MAE for tbl, key, _ in plan if key == k
+            v = [tbl.verified[r][c] and tbl.worst_char_mae[r][c] <= GDI_EXACT_MAE for tbl, key, _ in plan if key == k
                  for r in range(len(tbl.rows)) for c in range(len(tbl.rows[r]))
-                 if tbl.verified[r][c] and len(tbl.rows[r][c].strip()) >= 3]  # a '-' or 'V' can match exactly anyway
+                 if len(tbl.rows[r][c].strip()) >= 3]  # a '-' or 'V' can match exactly anyway
             return sum(v) / len(v) if v else 0.0
 
         # PDF pages too: a capture pasted into a PDF keeps its pixels (another PC's capture: 1 -> 14 of 16 confirmed)
-        other_pc = {k: groups[k] for k in groups if not fitted[k] and exact_share(k) < 0.5}
+        other_pc = {k: groups[k] for k in groups if not fitted[k] and exact_share(k) < 0.3}
         if other_pc and not job.cancel_event.is_set():
             # GDI scores sibling families alike ('Segoe UI Historic' for Segoe UI): the installed shorter names too
             installed = set(enumerate_system_fonts())
@@ -642,13 +642,17 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
     are not Edge's (small Arial is drawn without anti-aliasing), so the GDI decoder reads nothing. The GDI ClearType
     score still ranks the right font first: the top fonts are each drawn by Edge in grayscale, their glyphs read the
     cells, and a reading is confirmed by the Edge re-draw alone (the usual unique-match rule). The font that
-    confirms most cells is kept. Latin text only."""
+    confirms most cells is kept. Hangul too: syllables are read with GDI's."""
     tables = [t for t in job.tables if t.grid is not None and t.font_fit < NO_FONT_BELOW and t.cell_bboxes is not None]
     browser = browser_check.find_browser() if tables else None
     if browser is None:
         return
-    from .font_detector import TIER1_LATIN_FONTS, _pick_sample_strips, _score_font_candidate_zero_shot
+    from .font_detector import TIER1_KOREAN_FONTS, TIER1_LATIN_FONTS, _pick_sample_strips, _score_font_candidate_zero_shot
+    from .hangul_bank import HangulBank
     installed = set(enumerate_system_fonts())
+    # per text height: the font a table of this document confirmed with (later pages start there, without the
+    # ranking and size fit), or None when none did (a resampled page: later ones at that height are skipped)
+    memo: Dict[tuple, Optional[tuple]] = {}
     for tbl in tables:
         if job.cancel_event.is_set():
             return
@@ -659,23 +663,31 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
             continue
         job.message = "흑백 글자 캡처: 브라우저 글자로 다시 읽는 중..."
         heights, has_hangul, _ = estimate_font_heights_and_script(strips)
-        if has_hangul:
+        # Hangul: GDI ClearType syllables read Edge grayscale ones close enough for a first reading (13 px Malgun
+        # Gothic: 19 of 24 cells), and the Edge re-draw proves it (no grayscale twins outside look_alikes, 10-15 px)
+        hkey = (has_hangul,) + tuple(sorted(h for h in heights if h < 0))
+        if hkey in memo and memo[hkey] is None:
             continue
-        samples = _pick_sample_strips(tbl.grid, max_samples=4)
-        ranked = []
-        for face in dict.fromkeys(f for f in TIER1_LATIN_FONTS if f in installed):
-            for w in (400, 700):
-                for fh in sorted({h for h in heights if h < 0} | {h + d for h in heights if h < 0 for d in (-1, 1)}):
-                    sc = _score_font_candidate_zero_shot(samples, face, w, fh, use_hangul=False)
-                    if sc is not None:
-                        ranked.append((sc[0], face, w, fh))
+        if hkey in memo:
+            tops = [(None,) + memo[hkey][:3]]
+        else:
+            samples = _pick_sample_strips(tbl.grid, max_samples=4)
+            ranked = []
+            for face in dict.fromkeys(f for f in (TIER1_KOREAN_FONTS if has_hangul else TIER1_LATIN_FONTS) if f in installed):
+                for w in (400, 700):
+                    for fh in sorted({h for h in heights if h < 0} | {h + d for h in heights if h < 0 for d in (-1, 1)}):
+                        sc = _score_font_candidate_zero_shot(samples, face, w, fh, use_hangul=has_hangul)
+                        if sc is not None:
+                            ranked.append((sc[0], face, w, fh))
+            tops = sorted(ranked, reverse=True)[:GRAY_KEYS]
         best = None
-        for _, face, w, fh in sorted(ranked, reverse=True)[:GRAY_KEYS]:
+        for _, face, w, fh in tops:
             if job.cancel_event.is_set():
                 return
             font = (face, w, float(abs(fh)), 1.0, "gray")
             try:
-                dec = MultiFontDecoder(LineDecoder(GlyphBank.from_windows_gdi(font_face=face, font_height=fh, weight=w)))
+                dec = MultiFontDecoder(LineDecoder(GlyphBank.from_windows_gdi(font_face=face, font_height=fh, weight=w),
+                                                   hangul_bank=HangulBank.get_or_build(face, fh, w) if has_hangul else None))
                 crop0 = cells[0][2].astype(np.int16)
                 dec2 = _edge_learned_decoder(browser, dec, [font], (browser_check.background(crop0), browser_check.text_colour(crop0)))
                 if dec2 is None:
@@ -686,7 +698,10 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
                 calib = sorted(((c.astype(np.int16), rows[ri][ci].strip()) for ri, ci, c in cells if rows[ri][ci].strip()),
                                key=lambda cr: -len(cr[1]))[:4]
                 cands = [f + ("gray",) for f in browser_check.font_candidates(face, w, float(abs(fh)))]
-                fonts = browser_check.fit_fonts(browser, {0: (cands, calib)})[0] if calib else []
+                if hkey in memo:
+                    fonts = memo[hkey][3]
+                else:
+                    fonts = browser_check.fit_fonts(browser, {0: (cands, calib)})[0] if calib else []
                 if fonts and fonts[0] != font:
                     dec3 = _edge_learned_decoder(browser, dec, fonts[:1], (browser_check.background(crop0), browser_check.text_colour(crop0)))
                     if dec3 is not None:
@@ -698,10 +713,13 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
                 return
             got = {(ri, ci): r for (ri, ci, _), r in zip(todo, res) if r}
             if best is None or len(got) > len(best[0]):
-                best = (got, rows, f"{face} {'Bold' if w >= 600 else 'Regular'} ({abs(fh)}px) Edge grayscale x{fonts[0][3]:g}")
+                best = (got, rows, f"{face} {'Bold' if w >= 600 else 'Regular'} ({abs(fh)}px) Edge grayscale x{fonts[0][3]:g}",
+                        (face, w, fh, fonts))
+        if hkey not in memo:
+            memo[hkey] = best[3] if best and best[0] else None
         if not best or not best[0]:
             continue
-        got, rows, name = best
+        got, rows, name, _ = best
         for ri, row in enumerate(rows):
             for ci, text in enumerate(row):
                 if (ri, ci) in got:

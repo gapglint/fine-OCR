@@ -87,17 +87,22 @@ HELDOUT = [  # tables of the held-out sweep that let a wrong cell through withou
     ("15px Calibri", [['315.62', '_X;m', 'brk:C', '|k:XsBh = 46.70V'], ['885.9', '_P0k G7b2mh', 'wBlmTR;', 'PKhV-b yM45e.Z'],
                       ['vHe Kn2eO_P', '168.84', '89.870', '35B, Rrl8'], ['XSlz', 'k.n5oS FV3zpx', '634.245', 'c:s fosbOc3T'],
                       ['-28.70', 'V-W02.wv_ = 11.06%', 'lp IMwb0Wv', 'AV39nv'], ['659.352', '351.87', '4mVc', '351.0']]),
+    # ClearType off: no GDI font fits, the grayscale pass skipped Hangul text (0 of 24 till 0.3.22)
+    ("13px 'Malgun Gothic'", [['뺀뎅', '419.5 4', '쳬쁑 152', '해걱 6sH9b'], ['932.21', '친송곶', '4gp39y 퇀쩨튬맏', '튀져귈퀑붓 344.91'],
+                              ['녜챙특담', '윙탔굴켄깝', '980.54 려툐뱐', '493.50'], ['옰치삣헹', '퍄훠뫄', 'DVUrR 짝엥갊핍', '벙룝 뇝혭뺄'],
+                              ['fb', '빈삠닻른 렐랐', '샅쇽췰 446', '쩝립뻘닸'], ['s1Hbtb 랖쳰', '패쵸밧 졍쐰', '됴뭍꺌슷 쌀숫', '듄걘훔급']],
+     ["--disable-lcd-text"]),
 ]
 
 
 def heldout_tables(browser, d):
-    for n, (font, rows) in enumerate(HELDOUT):
+    for n, (font, rows, *flags) in enumerate(HELDOUT):
         body = "".join("<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>" for r in rows)
         hp, png = os.path.join(d, f"h{n}.html"), os.path.join(d, f"h{n}.png")
         open(hp, "w", encoding="utf-8").write(
             '<!doctype html><meta charset="utf-8"><style>body{margin:16px;background:#fff;color:#000}table{border-collapse:collapse}'
             f"td{{border:1px solid #000;padding:3px 8px;font:{font};white-space:pre}}</style><table>{body}</table>")
-        subprocess.run([browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
+        subprocess.run([browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1", *(flags[0] if flags else []),
                         f"--user-data-dir={os.path.join(d, f'prof_h{n}')}", f"--screenshot={png}", "--window-size=900,420",
                         "file:///" + hp.replace("\\", "/")], capture_output=True, timeout=120)
         run(d, png, {c for r in rows for c in r}, font)
