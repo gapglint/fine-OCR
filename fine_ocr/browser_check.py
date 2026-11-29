@@ -469,7 +469,8 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
         # no colour fringe: grayscale smoothing only; a fringe: ClearType looks only
         gray = no_fringe([c[0] for c in groups[k][1]])  # cells: (crop, text[, lossy])
         fonts = [tuple(f[:4]) + (lk,) for f in fs for lk in LOOKS if lk and (lk == "gray") == gray]
-        for rnd, lead in enumerate(good[:len(LOOK_LEADS)]):
+        lossy = any(len(c) > 2 and c[2] for c in groups[k][1])  # JPEG: more misread cells, every sized one leads
+        for rnd, lead in enumerate(good if lossy else good[:len(LOOK_LEADS)]):
             tries[(k, rnd)] = (fonts, [groups[k][1][lead]] + [c for n, c in enumerate(groups[k][1]) if n != lead])
     fits = fit_fonts(browser, tries) if tries else {}
     out: Dict[tuple, List[Font]] = {}

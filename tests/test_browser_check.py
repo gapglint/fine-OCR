@@ -54,7 +54,7 @@ def main():
             print(f"{name} in a PDF ({kind}): verified {sum(v for _, v in cells)} of {len(truth)}")
             if kind == "png":  # the pixels are kept: the look search and the grayscale pass run on PDF pages too (1 / 0 till 0.3.21)
                 assert sum(v for _, v in cells) >= 12, f"{name} in a PDF: only {sum(v for _, v in cells)} verified"
-            if kind == "jpeg" and name != "other contrast":  # luma re-draw with a guard band (0 till 0.3.24 on ClearType)
+            if kind == "jpeg":  # luma re-draw with a guard band (0 till 0.3.24 on ClearType; other contrast 0 till 0.3.25)
                 assert sum(v for _, v in cells) >= 10, f"{name} as JPEG in a PDF: only {sum(v for _, v in cells)} verified"
     # the capture that let 'lQ' and 'lnput offset' through inside a PDF: a borderless Segoe UI table, other contrast
     spec = [["Parameter", "Symbol", "Min", "Typ", "Max", "Unit"], ["Supply voltage", "VDD", "4.5", "5.0", "5.5", "V"],
