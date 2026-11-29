@@ -24,6 +24,7 @@ from PIL import Image
 
 PHASES = 64  # Chromium lays text out in 1/64 px units: every start position within a device pixel
 PROBE = (0, 16, 32, 48)  # first pass: the ink box size barely depends on the phase
+LOSSY_GUARD = 20  # a lossy cell: another reading within PIX_TOL + this blocks a unique match (JPEG q90 luma noise <= 14)
 PIX_TOL = 20  # per channel; the same page drawn by headless and windowed Edge differs by <= 6
 INK = 60  # |pixel - background| summed over RGB: ink, as in the web cell crops
 SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)  # Windows display scaling
@@ -265,6 +266,24 @@ def background(crop: np.ndarray) -> Tuple[int, int, int]:
     return tuple(int(v) for v in np.median(edge, axis=0))
 
 
+def _luma(a: np.ndarray) -> np.ndarray:
+    """Rec. 601 luma in all three channels: JPEG keeps it (q90: <= 14 levels off) while 4:2:0 chroma subsampling
+    smears ClearType's colour fringes by 100+ levels."""
+    a = a.astype(np.int32)  # int16 crops: 255 * 587 overflows
+    y = (a[..., 0] * 299 + a[..., 1] * 587 + a[..., 2] * 114 + 500) // 1000
+    return np.repeat(y[..., None], 3, axis=-1).astype(np.int16)
+
+
+def _max_diff(crop: np.ndarray, bg, drawn: np.ndarray) -> Optional[int]:
+    """Largest |diff| around the ink of two same-size ink boxes, else None."""
+    a, b = _ink_box(crop, bg), _ink_box(drawn, bg)
+    if a is None or b is None or (a[1] - a[0], a[3] - a[2]) != (b[1] - b[0], b[3] - b[2]):
+        return None
+    if min(a[0], a[2], b[0], b[2]) < 1 or a[1] >= crop.shape[0] or a[3] >= crop.shape[1]             or b[1] >= drawn.shape[0] or b[3] >= drawn.shape[1]:
+        return None
+    return int(np.abs(crop[a[0] - 1 : a[1] + 1, a[2] - 1 : a[3] + 1] - drawn[b[0] - 1 : b[1] + 1, b[2] - 1 : b[3] + 1]).max())
+
+
 def match_error(crop: np.ndarray, bg, drawn: np.ndarray) -> Optional[float]:
     """Mean |diff| (0..255) when `drawn` reproduces `crop` within PIX_TOL everywhere around the ink, else None."""
     a, b = _ink_box(crop, bg), _ink_box(drawn, bg)
@@ -291,10 +310,15 @@ def _boxes(drawings: List[np.ndarray], bg) -> List[Optional[Tuple[int, int, int,
     return out
 
 
-def _matches(browser: str, pairs: List[Tuple[int, Item]], prepared) -> Dict[int, float]:
+def _matches(browser: str, pairs: List[Tuple[int, Item]], prepared, near: Optional[set] = None) -> Dict[int, float]:
     """pairs: (cell index, item) -> {pair index: mean error} for items some phase reproduces.
-    Probe phases first; all 64 only for items whose ink box height fits and width is within a pixel."""
+    Probe phases first; all 64 only for items whose ink box height fits and width is within a pixel.
+    Lossy cells (JPEG) are compared in luma; `near` gets the pairs a lossy cell's drawing comes within
+    PIX_TOL + LOSSY_GUARD of (a reading that close blocks another one's unique match)."""
     cell_box = [_ink_box(p[0], p[1]) for p in prepared]
+
+    def look_as(ci, dr):
+        return [_luma(d) for d in dr] if prepared[ci][4] else dr
 
     def size(b):
         return (b[1] - b[0], b[3] - b[2])
@@ -304,7 +328,7 @@ def _matches(browser: str, pairs: List[Tuple[int, Item]], prepared) -> Dict[int,
     def probe(n, dr):
         ci = pairs[n][0]
         ah, aw = size(cell_box[ci])
-        if any(b and size(b)[0] == ah and abs(size(b)[1] - aw) <= 1 for b in _boxes(dr, prepared[ci][1])):
+        if any(b and size(b)[0] == ah and abs(size(b)[1] - aw) <= 1 for b in _boxes(look_as(ci, dr), prepared[ci][1])):
             keep.add(n)
 
     render_all(browser, [it for _, it in pairs], PROBE, probe)
@@ -313,11 +337,17 @@ def _matches(browser: str, pairs: List[Tuple[int, Item]], prepared) -> Dict[int,
 
     def full(k, dr):
         n = kept[k]
-        crop, bg = prepared[pairs[n][0]][:2]
-        want = size(cell_box[pairs[n][0]])
+        ci = pairs[n][0]
+        crop, bg = prepared[ci][:2]
+        dr = look_as(ci, dr)
+        want = size(cell_box[ci])
         errs = [e for d, b in zip(dr, _boxes(dr, bg)) if b and size(b) == want and (e := match_error(crop, bg, d)) is not None]
         if errs:
             out[n] = min(errs)
+        if near is not None and prepared[ci][4] and any(
+                b and size(b) == want and (m := _max_diff(crop, bg, d)) is not None and m <= PIX_TOL + LOSSY_GUARD
+                for d, b in zip(dr, _boxes(dr, bg))):
+            near.add(n)
 
     render_all(browser, [pairs[n][1] for n in kept], range(PHASES), full)
     return out
@@ -336,21 +366,28 @@ def text_colour(crop: np.ndarray) -> Tuple[int, int, int]:
     return (0, 0, 0) if int(c.sum()) <= 24 else tuple(int(v) for v in c)
 
 
-def _prepare(crop: np.ndarray, text: str):
+def _prepare(crop: np.ndarray, text: str, lossy: bool = False):
+    """(compared crop, its background, text, text colour, lossy, drawing background); a lossy (JPEG) crop is
+    compared in luma, its colours are read and drawn from the original."""
     bg = background(crop)
     ok = bool(text) and _ink_box(crop, bg) is not None and np.abs(crop - np.asarray(bg, np.int16)).sum(axis=2).max() > 300
-    return (crop, bg, text, text_colour(crop)) if ok else None  # needs dark ink on a light background
+    if not ok:
+        return None  # needs dark ink on a light background
+    if not lossy:
+        return (crop, bg, text, text_colour(crop), False, bg)
+    lc = _luma(crop)
+    return (lc, background(lc), text, text_colour(crop), True, bg)
 
 
 def _fit_hits(browser: str, groups) -> Dict[tuple, Dict[Font, set]]:
     """key -> {font: indices of the calibration cells that font reproduces}"""
     prepared, pairs, owner = [], [], []
     for key, (fonts, cells) in groups.items():
-        for n, (crop, text) in enumerate(cells):
-            p = _prepare(crop, text)
+        for n, cell in enumerate(cells):
+            p = _prepare(*cell)
             if p is not None:
                 prepared.append(p)
-                pairs += [(len(prepared) - 1, (text, f, (p[1], p[3]))) for f in fonts]
+                pairs += [(len(prepared) - 1, (p[2], f, (p[5], p[3]))) for f in fonts]
                 owner += [(key, n)] * len(fonts)
     hits: Dict[tuple, Dict[Font, set]] = {k: {} for k in groups}
     for n in _matches(browser, pairs, prepared):
@@ -409,7 +446,7 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
             if p is None:
                 continue
             prepared.append(p)
-            pairs += [(len(prepared) - 1, (p[2], f, (p[1], p[3]))) for f in fonts]
+            pairs += [(len(prepared) - 1, (p[2], f, (p[5], p[3]))) for f in fonts]
             owner += [(key, n)] * len(fonts)
     boxes = [_ink_box(p[0], p[1]) for p in prepared]
 
@@ -417,6 +454,8 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
         ci = pairs[n][0]
         h, w = boxes[ci][1] - boxes[ci][0], boxes[ci][3] - boxes[ci][2]
         # +-1: another contrast moves the faintest edge pixels across the ink threshold
+        if prepared[ci][4]:
+            dr = [_luma(d) for d in dr]
         if any(b and abs(b[1] - b[0] - h) <= 1 and abs(b[3] - b[2] - w) <= 1 for b in _boxes(dr, prepared[ci][1])):
             key, cell = owner[n]
             sized.setdefault(key, {}).setdefault(pairs[n][1][1], set()).add(cell)
@@ -428,7 +467,7 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
     for k, fs in sized.items():
         good = sorted(set().union(*fs.values()))
         # no colour fringe: grayscale smoothing only; a fringe: ClearType looks only
-        gray = no_fringe([c for c, _ in groups[k][1]])
+        gray = no_fringe([c[0] for c in groups[k][1]])  # cells: (crop, text[, lossy])
         fonts = [tuple(f[:4]) + (lk,) for f in fs for lk in LOOKS if lk and (lk == "gray") == gray]
         for rnd, lead in enumerate(good[:len(LOOK_LEADS)]):
             tries[(k, rnd)] = (fonts, [groups[k][1][lead]] + [c for n, c in enumerate(groups[k][1]) if n != lead])
@@ -445,21 +484,27 @@ def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> Lis
     pixels in one of the cell's fitted fonts; False when checked but none or several do; None when the cell cannot
     be checked (no fitted font, no dark ink). Cells nothing reproduces get a second round with bigger misreads
     (more_alikes); a single swap that twins with the reading was already seen in the first. All cells share the
-    same browser launches."""
+    same browser launches. A cell may carry a 4th element, lossy (JPEG page): compared in luma, and a reading that
+    comes within PIX_TOL + LOSSY_GUARD blocks another's unique match (the truth among the candidates, its JPEG
+    noise pushed past PIX_TOL, cannot let a look-alike through)."""
     prepared, where = [], []
-    for ci, (crop, text, fonts) in enumerate(cells):
-        p = _prepare(crop, text) if fonts else None
+    for ci, (crop, text, fonts, *lossy) in enumerate(cells):
+        p = _prepare(crop, text, bool(lossy and lossy[0])) if fonts else None
         if p is not None:
             prepared.append(p)
             where.append(ci)
     found: Dict[int, Dict[str, float]] = {}
+    close: Dict[int, set] = {}  # lossy cells: readings within the guard band
 
     def run(todo, cands, fonts):
-        pairs = [(i, (cand, f, (prepared[i][1], prepared[i][3]))) for i in todo
+        pairs = [(i, (cand, f, (prepared[i][5], prepared[i][3]))) for i in todo
                  for cand in cands(prepared[i][2]) for f in fonts(cells[where[i]][2])]
-        for n, e in _matches(browser, pairs, prepared).items():
+        near: set = set()
+        for n, e in _matches(browser, pairs, prepared, near).items():
             i, (cand, _, _) = pairs[n]
             found.setdefault(i, {})[cand] = min(e, found.get(i, {}).get(cand, e))
+        for n in near:
+            close.setdefault(pairs[n][0], set()).add(pairs[n][1][0])
 
     # the two best fonts first; the others (a bold header's weight) only for cells those leave unexplained
     run(range(len(where)), lambda t: [t] + look_alikes(t), lambda f: f[:2])
@@ -469,7 +514,8 @@ def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> Lis
     result: List[Union[None, bool, Tuple[str, float]]] = [None] * len(cells)
     for i, ci in enumerate(where):
         hit = found.get(i, {})
-        result[ci] = next(iter(hit.items())) if len(hit) == 1 else False  # exactly one reading reproduces the pixels
+        # exactly one reading reproduces the pixels (lossy: and no other comes within the guard band)
+        result[ci] = next(iter(hit.items())) if len(hit) == 1 and close.get(i, set()) <= set(hit) else False
     return result
 
 

@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -83,6 +84,7 @@ class WebTableData:
     layout: Any = None  # original structure: {"rows", "cols", "cells": [{r, c, rs, cs, text, verified, header}]}
     pos: tuple = (0.0, 0.0, 1.0, 0.0)  # (x0, top, x1, bottom) as page shares: where the Word rebuild puts it
     redrawn: set = field(default_factory=set)  # (row, col) cells a browser re-draw reproduced
+    lossy: bool = False  # the page image is JPEG: the browser re-draw compares luma with a guard band
 
     def audit_count(self) -> int:
         # every unverified cell, also ones with no text (ink no font could reproduce)
@@ -220,6 +222,7 @@ def _mostly_verified(details) -> bool:
 
 
 FRESH_DETECTION_BELOW = 0.6  # a full font search takes minutes: only when the table clearly is another font
+LOSSY_FORMATS = {"jpeg", "jpg", "mpo", "jpeg2000"}  # PIL format names of lossy page images
 NO_FONT_BELOW = 0.1  # best candidate fits < 10% of the sample: no usable font (scan, print, missing font)
 SAMPLE_CELLS = 16
 
@@ -543,7 +546,8 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
     plan = []  # (table, font key, review cells)
     groups: Dict[tuple, tuple] = {}
     for tbl in job.tables:
-        if tbl.grid is None or tbl.decoder is None or tbl.font_fit < NO_FONT_BELOW:
+        # a JPEG page: its noise fails GDI's strict gates, so a low fit says little (13 px Arial: 0.08); Edge decides
+        if tbl.grid is None or tbl.decoder is None or (tbl.font_fit < NO_FONT_BELOW and not tbl.lossy):
             continue
         cand = [(ri, ci) for ri, row in enumerate(tbl.rows) for ci, t in enumerate(row) if _browser_cell(t)]
         todo = cand  # verified cells too: they may be confirmed wrongly on browser text
@@ -551,23 +555,33 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
             continue
         banks = [d.bank for d in [tbl.decoder.primary] + tbl.decoder.fallbacks]
         keys = list(dict.fromkeys((b.font_face, b.font_weight, abs(b.font_height)) for b in banks))[:3]
-        plan.append((tbl, keys[0], todo))
+        key = keys[0] + (("lossy",) if tbl.lossy else ())  # a JPEG page never fits the font of a lossless one
+        plan.append((tbl, key, todo))
         ranked = sorted(cand, key=lambda rc: (not tbl.verified[rc[0]][rc[1]], -len(tbl.rows[rc[0]][rc[1]])))
         calib = []  # one cell per row first, the top row among them: a bold header fits only the bold font
         for rc in [rc for rc in ranked if rc[0] == min(r for r, _ in cand)][:1] + ranked + ranked:
-            if len(calib) < 4 and rc not in calib and (rc[0] not in {r for r, _ in calib} or len(calib) >= len({r for r, _ in cand})):
+            if len(calib) < (8 if tbl.lossy else 4) and rc not in calib and (rc[0] not in {r for r, _ in calib} or len(calib) >= len({r for r, _ in cand})):
                 calib.append(rc)
-        if keys[0] not in groups:
-            groups[keys[0]] = (
+        if key not in groups:
+            groups[key] = (
                 # the other weight too: a bold header the GDI search read with the regular font
                 list(dict.fromkeys(f for k in keys + [(keys[0][0], 1100 - keys[0][1], keys[0][2])] for f in browser_check.font_candidates(*k))),
-                [(c.astype(np.int16), tbl.rows[ri][ci].strip()) for ri, ci in calib if (c := _text_crop(tbl, ri, ci)) is not None],
+                [(c.astype(np.int16), tbl.rows[ri][ci].strip(), tbl.lossy) for ri, ci in calib if (c := _text_crop(tbl, ri, ci)) is not None],
             )
     if not plan or job.cancel_event.is_set():
         return
     job.message = "브라우저 화면 글자 재확인 중..."
     try:
         fitted = browser_check.fit_fonts(browser, groups)
+        # a JPEG page reads more cells wrong (13 px Arial: 13 of 24) and the fit drops a font its first cell misses:
+        # each further calibration cell leads once, in shared launches; the earliest that fits wins
+        retry = {(k, n): (groups[k][0], [groups[k][1][n]] + [c for i, c in enumerate(groups[k][1]) if i != n])
+                 for k in groups if not fitted[k] and k[-1] == "lossy" for n in range(1, len(groups[k][1]))}
+        if retry:
+            got = browser_check.fit_fonts(browser, retry)
+            for k, n in sorted(retry, key=lambda t: t[1]):
+                if got[(k, n)] and not fitted[k]:
+                    fitted[k] = got[(k, n)]
         # no fit, and GDI matched few readable cells exactly (GDI captures 0.55 - 1, browser text 0 - 0.05; a share of
         # the verified cells alone read 1.0 when one exact cell was all that passed): browser text from another PC
         def exact_share(k):
@@ -609,10 +623,11 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
             for ri, ci in todo:
                 crop = _text_crop(tbl, ri, ci)
                 if crop is not None and fitted[key]:
-                    cells.append((crop.astype(np.int16), tbl.rows[ri][ci].strip(), fitted[key]))
+                    cells.append((crop.astype(np.int16), tbl.rows[ri][ci].strip(), fitted[key], tbl.lossy))
                     where.append((tbl, ri, ci, tbl.rows[ri][ci], tbl.verified[ri][ci]))
         res = browser_check.verify(browser, cells) if cells and not job.cancel_event.is_set() else []
     except Exception:  # browser missing, blocked by policy or timed out: the cells simply stay in review
+        traceback.print_exc()  # never silent: a bug here once dropped every other-PC fit unnoticed
         return
     for (tbl, ri, ci, text, was_ok), r in zip(where, res):
         if r is None or tbl.rows[ri][ci] != text or tbl.verified[ri][ci] != was_ok:
@@ -665,7 +680,7 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
         heights, has_hangul, _ = estimate_font_heights_and_script(strips)
         # Hangul: GDI ClearType syllables read Edge grayscale ones close enough for a first reading (13 px Malgun
         # Gothic: 19 of 24 cells), and the Edge re-draw proves it (no grayscale twins outside look_alikes, 10-15 px)
-        hkey = (has_hangul,) + tuple(sorted(h for h in heights if h < 0))
+        hkey = (has_hangul, tbl.lossy) + tuple(sorted(h for h in heights if h < 0))
         if hkey in memo and memo[hkey] is None:
             continue
         if hkey in memo:
@@ -695,7 +710,7 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
                 rows, _ = dec2.decode_table(tbl.grid, keep_audit_canvases=False)
                 # the first reading is close enough to fit the browser size and display scale (125 %: GDI em 16 for
                 # CSS 13 px); then read again with the fitted font's glyphs
-                calib = sorted(((c.astype(np.int16), rows[ri][ci].strip()) for ri, ci, c in cells if rows[ri][ci].strip()),
+                calib = sorted(((c.astype(np.int16), rows[ri][ci].strip(), tbl.lossy) for ri, ci, c in cells if rows[ri][ci].strip()),
                                key=lambda cr: -len(cr[1]))[:4]
                 cands = [f + ("gray",) for f in browser_check.font_candidates(face, w, float(abs(fh)))]
                 if hkey in memo:
@@ -708,8 +723,9 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
                         rows, _ = dec3.decode_table(tbl.grid, keep_audit_canvases=False)
                 fonts = fonts or [font]
                 todo = [(ri, ci, c) for ri, ci, c in cells if rows[ri][ci].strip()]
-                res = browser_check.verify(browser, [(c.astype(np.int16), rows[ri][ci].strip(), fonts) for ri, ci, c in todo])
+                res = browser_check.verify(browser, [(c.astype(np.int16), rows[ri][ci].strip(), fonts, tbl.lossy) for ri, ci, c in todo])
             except Exception:  # browser missing / blocked / timed out: the cells stay in review
+                traceback.print_exc()
                 return
             got = {(ri, ci): r for (ri, ci, _), r in zip(todo, res) if r}
             if best is None or len(got) > len(best[0]):
@@ -876,7 +892,11 @@ def _run_job_thread(job: ExtractionJob) -> None:
                                     decoders.append(cand)
                                     scores[len(decoders) - 1] = _sample_fit(cand[0], grid, sample)
                         chosen = max(scores, key=scores.get)
-                        if scores[chosen] < NO_FONT_BELOW:
+                        # a JPEG ClearType capture fails GDI's strict gates on its noise alone: read it anyway, the
+                        # Edge re-draw (luma, guard band) decides (grayscale ones go to the grayscale pass)
+                        lossy_ct = content.image.ext in LOSSY_FORMATS and not browser_check.no_fringe(
+                            [st.ink_rgb for r in grid.rows for c in r for st in c.lines][:40])
+                        if scores[chosen] < NO_FONT_BELOW and not lossy_ct:
                             full_res = _no_font_result(grid)  # nothing fits: review, font finder, no full decode
                         elif full_res is None or chosen != cur_dec:
                             full_res = _decode_with(decoders[chosen][0], grid)
@@ -919,6 +939,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             reasons=[[list(d.audit_reasons) for d in dr] for dr in details],
                             elapsed_ms=elapsed,
                             page_rgb=content.image.rgb,
+                            lossy=content.image.ext in LOSSY_FORMATS,
                             cell_bboxes=bboxes,
                             obs_canvases=obs_map,
                             recon_canvases=rec_map,
