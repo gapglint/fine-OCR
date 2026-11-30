@@ -86,6 +86,19 @@ _KO_T = [{0, 1, 2, 3, 24}, {0, 4, 5, 6}, {0, 7, 8, 22, 23, 25}, {8, 9, 10, 11, 1
          {0, 19, 20}, {0, 21, 27}]
 
 
+# Smallest device px per face whose 11,172 syllables were scanned for twins outside _hangul_alikes and found none.
+# Below it (Gulim / Dotum 10 px draw embedded bitmaps: different syllables, identical pixels) and in faces never
+# scanned, a reading with Hangul is not confirmed.
+HANGUL_MIN_PX = {"malgun gothic": 10, "맑은 고딕": 10, "batang": 10, "바탕": 10, "gulim": 11, "굴림": 11,
+                  "dotum": 11, "돋움": 11}
+HANGUL_MIN_PX_LOSSY = {"malgun gothic": 12, "맑은 고딕": 12}  # the same scan in luma at PIX_TOL + LOSSY_GUARD
+
+
+def _hangul_unproven(text: str, font: Font, lossy: bool = False) -> bool:
+    least = (HANGUL_MIN_PX_LOSSY if lossy else HANGUL_MIN_PX).get(font[0].lower(), 1e9)
+    return any("가" <= ch <= "힣" for ch in text) and font[2] * font[3] < least
+
+
 def _hangul_alikes(ch: str) -> List[str]:
     n = ord(ch) - 0xAC00
     if not 0 <= n < 11172:
@@ -516,7 +529,8 @@ def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> Lis
     for i, ci in enumerate(where):
         hit = found.get(i, {})
         # exactly one reading reproduces the pixels (lossy: and no other comes within the guard band)
-        result[ci] = next(iter(hit.items())) if len(hit) == 1 and close.get(i, set()) <= set(hit) else False
+        ok = len(hit) == 1 and close.get(i, set()) <= set(hit) and not any(_hangul_unproven(t, f, prepared[i][4]) for t in hit for f in cells[ci][2])
+        result[ci] = next(iter(hit.items())) if ok else False
     return result
 
 

@@ -143,5 +143,22 @@ def run(d, png, truth, name):
     assert counts["1"] > counts["0"], counts
 
 
+def bitmap_twins():
+    """Gulim 10 px draws embedded bitmaps: 0xB402 and 0xBAE6 come out pixel-identical and are no jamo swap of each
+    other, so a reading of one must not be confirmed on the other's pixels (6 wrong cells in a table till 0.3.26)."""
+    browser = browser_check.find_browser()
+    if browser is None:
+        return
+    import numpy as np
+    a, b, f = "됂됂", "됂뫦", ("Gulim", 400, 10.0, 1.0)
+    da, db = (browser_check.render_all(browser, [(t, f, ((255, 255, 255), (0, 0, 0)))], [0])[0][0] for t in (a, b))
+    assert da.shape == db.shape and np.abs(da.astype(int) - db).max() <= browser_check.PIX_TOL, "premise: twins"
+    assert b not in browser_check.look_alikes(a)
+    res = browser_check.verify(browser, [(da.astype(np.int16), b, [f])])
+    assert not res[0], res
+    print("Gulim 10 px bitmap twins: not confirmed")
+
+
 if __name__ == "__main__":
     main()
+    bitmap_twins()
