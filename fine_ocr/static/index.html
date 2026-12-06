@@ -65,6 +65,14 @@
   header button:hover:not(:disabled) { background: var(--accent-soft); color: var(--fg); }
   header button.primary { background: var(--accent); color: var(--head-bg); border-color: var(--accent); }
   header button.primary:hover:not(:disabled) { background: var(--accent-hover); color: var(--head-bg); }
+  details.more { position: relative; }
+  details.more > summary, details.opts > summary { cursor: pointer; list-style: none; padding: 5px 10px; border-radius: 4px; }
+  details.more > summary { color: var(--head-fg); border: 1px solid var(--head-muted); }
+  details.opts > summary { color: var(--muted); }
+  .more-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 50; background: var(--head-bg); padding: 6px;
+    border-radius: 6px; display: flex; flex-direction: column; gap: 4px; min-width: 170px; box-shadow: 0 4px 14px rgba(0,0,0,.25); }
+  details.opts[open] { display: flex; align-items: center; gap: 10px; }
+  .opts-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .controls {
     background: var(--panel); border-bottom: 1px solid var(--line); padding: 8px 16px;
     display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex-shrink: 0;
@@ -195,7 +203,9 @@
     <span id="backendBadge" class="badge">엔진 확인 중...</span>
   </div>
   <div class="exports">
-    <button id="btnXlsx" class="primary" disabled onclick="downloadFmt('xlsx')">Excel (.xlsx)</button>
+    <button id="btnOpen" class="primary" disabled onclick="openXlsx()">Excel로 열기</button>
+    <button id="btnXlsx" disabled onclick="downloadFmt('xlsx')" title="Excel (.xlsx) 파일로 저장">저장</button>
+    <details class="more"><summary>더보기</summary><div class="more-menu">
     <button id="btnDocx" disabled onclick="downloadFmt('docx')">Word (.docx)</button>
     <button id="btnCsv" disabled onclick="downloadFmt('csv')" title="읽은 그대로의 텍스트 (메모장·find 검색용). Excel로 열면 1.10이 1.1로 보일 수 있음">CSV (원본 그대로)</button>
     <button id="btnCsvExcel" disabled onclick="saveExport('csv_excel', 'csv', '_excel')" title="Excel로 열어도 1.10·007 같은 값이 그대로 보이도록 숫자가 든 셀을 =&quot;1.10&quot; 형태로 저장">CSV (숫자도 문자로)</button>
@@ -203,16 +213,19 @@
     <button id="btnJson" disabled onclick="downloadFmt('json')">JSON</button>
     <button id="btnAuditHtml" disabled onclick="openAuditHtml()">검수 리포트</button>
     <button id="btnFonts" hidden onclick="openFontFolder()" title="문서 폰트가 이 PC에 없을 때: 폰트 파일(.ttf/.otf/.ttc)을 이 폴더에 넣고 다시 추출. 설치되지 않고 이 프로그램에서만 사용됨">폰트 폴더</button>
+    </div></details>
   </div>
 </header>
 
 <div class="controls">
   <label class="dropzone" id="dropzone">
-    <span>PDF / PNG / JPG 끌어다 놓기 또는 클릭</span>
+    <span>PDF · 이미지 끌어다 놓기 · 클릭 · 캡처 후 Ctrl+V</span>
     <input type="file" id="fileInput" accept=".pdf,.png,.jpg,.jpeg,.bmp,.tif,.tiff">
   </label>
   <span id="fileNameLbl">선택된 파일 없음</span>
 
+  <button id="btnStop" class="danger" onclick="cancelExtract()" disabled>■ 중지</button>
+  <details class="opts"><summary>옵션</summary><div class="opts-row">
   <div class="ctrl-group">
     <label for="pagesInput">페이지:</label>
     <input type="text" id="pagesInput" value="all" style="width:110px;" title="예: all, main, 4-10, 4,12,15,35">
@@ -227,13 +240,13 @@
     <select id="bankSelect" style="display:none;"></select>
   </div>
 
-  <button id="btnStart" class="primary" onclick="startExtract()" disabled>▶ 테이블 추출</button>
-  <button id="btnStop" class="danger" onclick="cancelExtract()" disabled>■ 중지</button>
+  <button id="btnStart" onclick="startExtract()" disabled>다시 추출</button>
+  </div></details>
 </div>
 
 <div class="progress-wrap">
   <div class="bar-bg"><div id="progFill" class="bar-fill"></div></div>
-  <span id="statusText">PDF 또는 테이블 이미지를 끌어다 놓으세요 (영문·한글·다중 폰트·컬러 셀 완전 자동 지원).</span>
+  <span id="statusText">PDF · 표 이미지를 끌어다 놓거나, 화면을 캡처(Win+Shift+S)한 뒤 Ctrl+V 하면 바로 추출합니다.</span>
 </div>
 
 <div class="workspace">
@@ -288,8 +301,8 @@
       <div id="fontBanner" class="font-banner" hidden></div>
       <div id="tableScroll" class="table-scroll">
         <div class="empty-state">
-          <h2>PDF 또는 표 이미지를 이 창에 끌어다 놓으세요</h2>
-          <p>AI 없이 화면 폰트를 다시 그려 원본과 픽셀 단위로 대조합니다. 대조에 실패한 셀은 주황색으로 표시되니 확인 후 수정하세요.</p>
+          <h2>PDF · 표 이미지를 끌어다 놓거나 캡처 후 Ctrl+V</h2>
+          <p>AI 없이 화면 폰트를 다시 그려 원본과 픽셀 단위로 대조합니다. 대조에 실패한 셀은 주황색으로 표시됩니다 (Excel 파일에서는 노란색). 끝나면 <b>Excel로 열기</b> 또는 <b>저장</b>.</p>
           <div class="legend"><span class="pill ok">✓ 검증 완료</span><span class="pill warn">⚠ 검수 필요</span></div>
         </div>
       </div>
@@ -344,6 +357,7 @@ function setFile(f) {
     document.getElementById('modeSelect').value = 'auto';
     toggleBankSelect();
   }
+  startExtract();  // no extra click: a dropped / pasted file starts at once
 }
 
 document.getElementById('fileInput').addEventListener('change', e => setFile(e.target.files[0]));
@@ -353,6 +367,16 @@ let dragDepth = 0;
 window.addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; document.getElementById('globalOverlay').classList.add('show'); });
 window.addEventListener('dragleave', e => { e.preventDefault(); dragDepth--; if (dragDepth <= 0) { dragDepth = 0; document.getElementById('globalOverlay').classList.remove('show'); } });
 window.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('click', e => { document.querySelectorAll('details.more[open]').forEach(d => { if (!d.contains(e.target) || e.target.closest('.more-menu button')) d.open = false; }); });
+// Win+Shift+S capture, then Ctrl+V anywhere outside a text box
+window.addEventListener('paste', e => {
+  if (e.target.closest && e.target.closest('input, textarea, select')) return;
+  const f = [...(e.clipboardData?.files || [])].find(x => x.type.startsWith('image/'));
+  if (!f) return;
+  e.preventDefault();
+  const t = new Date(), p = n => String(n).padStart(2, '0');
+  setFile(new File([f], `캡처_${p(t.getHours())}${p(t.getMinutes())}${p(t.getSeconds())}.png`, {type: f.type}));
+});
 window.addEventListener('drop', e => {
   e.preventDefault(); dragDepth = 0;
   document.getElementById('globalOverlay').classList.remove('show');
@@ -361,6 +385,7 @@ window.addEventListener('drop', e => {
 
 async function startExtract() {
   if (!selectedFile) return;
+  if (pollTimer && currentJobId) { clearInterval(pollTimer); pollTimer = null; await cancelExtract(); }  // a new file replaces the running job
   const fd = new FormData();
   fd.append('file', selectedFile);
   fd.append('pages', document.getElementById('pagesInput').value.trim() || 'all');
@@ -394,7 +419,7 @@ async function cancelExtract() {
 }
 
 function setExportButtons(enabled) {
-  ['btnXlsx','btnDocx','btnCsv','btnCsvExcel','btnMd','btnJson','btnAuditHtml','btnNextAudit','btnCopyTsv'].forEach(id => {
+  ['btnOpen','btnXlsx','btnDocx','btnCsv','btnCsvExcel','btnMd','btnJson','btnAuditHtml','btnNextAudit','btnCopyTsv'].forEach(id => {
     document.getElementById(id).disabled = !enabled;
   });
 }
@@ -703,6 +728,20 @@ async function saveExport(fmt, ext, suffix = '') {
     if (saved) status.textContent = `저장됨: ${saved}`;
   } catch (e) {
     status.textContent = `저장 실패: ${e && e.message ? e.message : e} - 다른 폴더를 골라 다시 저장하세요.`;
+  }
+}
+
+async function openXlsx() {
+  if (!currentJobId) return;
+  const url = `/api/jobs/${currentJobId}/export/xlsx`;
+  if (!window.pywebview) { window.location.href = url; return; }
+  const base = (selectedFile ? selectedFile.name.replace(/\.[^.]+$/, '') : 'tables') + '_tables';
+  const status = document.getElementById('statusText');
+  try {
+    const opened = await window.pywebview.api.open_export(url, `${base}.xlsx`);
+    if (opened) status.textContent = `Excel로 열었습니다 - 주황(노란색) 셀은 원본과 한 번 확인하세요. 파일: ${opened}`;
+  } catch (e) {
+    status.textContent = `열기 실패: ${e && e.message ? e.message : e} - 저장 버튼으로 저장한 뒤 여세요.`;
   }
 }
 

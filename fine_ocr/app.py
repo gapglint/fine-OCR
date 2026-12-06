@@ -22,6 +22,22 @@ def _prepare_workdir() -> None:
         sys.stderr = sys.stderr or log
 
 
+OPENED_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "fine_ocr", "opened")
+
+
+def _remove_old_opened(max_age_s: float = 86400) -> None:
+    """Files from 'Excel로 열기' are user data: drop them a day later (Excel may still hold today's open)."""
+    if not os.path.isdir(OPENED_DIR):
+        return
+    for n in os.listdir(OPENED_DIR):
+        f = os.path.join(OPENED_DIR, n)
+        try:
+            if time.time() - os.path.getmtime(f) > max_age_s:
+                os.remove(f)
+        except OSError:
+            pass  # still open in Excel: try again next start
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -43,9 +59,26 @@ class _Api:
         os.startfile(USER_FONT_DIR)
         return USER_FONT_DIR
 
-    def save_export(self, path: str, filename: str) -> str:
+    def open_export(self, path: str, filename: str) -> str:
+        """Excel로 열기: write to the per-user 'opened' folder and open with the default app (no Save As)."""
+        if not path.startswith("/api/jobs/"):
+            return ""
+        stem, ext = os.path.splitext(os.path.basename(filename))
+        dest = os.path.join(OPENED_DIR, f"{stem}_{time.strftime('%H%M%S')}{ext}")  # a name Excel has not locked
+        os.makedirs(OPENED_DIR, exist_ok=True)
+        self._fetch(path, dest)
+        os.startfile(dest)
+        return dest
+
+    def _fetch(self, path: str, dest: str) -> None:
         import urllib.request
 
+        # bypass system/corporate proxy: it would not route 127.0.0.1
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(self._base + path) as r, open(dest, "wb") as f:
+            f.write(r.read())
+
+    def save_export(self, path: str, filename: str) -> str:
         import webview
 
         if not path.startswith("/api/jobs/"):  # only our own export routes
@@ -55,10 +88,7 @@ class _Api:
         if not dest:
             return ""
         dest = dest if isinstance(dest, str) else dest[0]
-        # bypass system/corporate proxy: it would not route 127.0.0.1
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(self._base + path) as r, open(dest, "wb") as f:
-            f.write(r.read())
+        self._fetch(path, dest)
         return dest
 
 
@@ -70,6 +100,7 @@ def main() -> None:
     from .web import app, remove_stale_temp_dirs
 
     remove_stale_temp_dirs()  # left by a run that was killed or crashed
+    _remove_old_opened()
 
     port = _free_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False))
