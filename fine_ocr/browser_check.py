@@ -43,7 +43,9 @@ EDGE_JOBS = max(1, int(os.environ.get("FINE_OCR_EDGE_JOBS") or max(2, min(6, (os
 CONFUSABLE = [
     "Il1|i!j", "O0oDQ", "S5s", "B83", "Z2z", "G6C", "gq9", "uvμµ", "nh", "ceo", ".,·", "-–—−_~",
     "'’`‘", "\"“”", ":;", "x×X", "°ºo", "([{", ")]}", "/\\|", "rt", "fr", "EF", "PR", "MN", "VW",
-    "KX", "UV",
+    "KX", "UV", "vy",
+    # browser text read by GDI templates (held-out tables: Arial '|' as ']', '6' as '8', Times 'f' as 't', '7' as '/')
+    "|[]", "]j", "68", "ft", "7/", "|'", "=–-",
 ]
 _SWAPS: Dict[str, str] = {}
 for _g in CONFUSABLE:
@@ -134,7 +136,7 @@ def _hangul_alikes(ch: str) -> List[str]:
     return sorted(out)
 
 
-MULTI = [("rn", "m"), ("m", "rn"), ("cl", "d"), ("d", "cl"), ("vv", "w"), ("w", "vv"), ("hn", "m"), ("ri", "n"), ("li", "h")]
+MULTI = [("rn", "m"), ("m", "rn"), ("ni", "m"), ("m", "ni"), ("in", "m"), ("m", "in"), ("cl", "d"), ("d", "cl"), ("vv", "w"), ("w", "vv"), ("hn", "m"), ("ri", "n"), ("li", "h")]
 MAX_SPACE_EDIT_LEN = 32
 STROKES = "Ili"  # GDI templates misread several of these in one browser word ('Rlse tlme', 'SuppIy voItage')
 MAX_STROKE_SPOTS = 3  # every combination is drawn: 3 ** 3 = 27 readings at most
