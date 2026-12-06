@@ -38,6 +38,29 @@ def _remove_old_opened(max_age_s: float = 86400) -> None:
             pass  # still open in Excel: try again next start
 
 
+def _tint_title_bar(window) -> None:
+    """Windows 11: paint the native title bar in the header's dark teal so bar and header read as one strip.
+    Snap, resize and the system buttons stay native. Older Windows ignores the attributes."""
+    import ctypes
+
+    try:
+        hwnd = window.native.Handle.ToInt64()
+        dwm = ctypes.windll.dwmapi
+        # COLORREF is 0x00BBGGRR: caption #10302c, caption text #e8f3f1 (border left default: dark edges look heavy)
+        for attr, colorref in ((35, 0x002C3010), (36, 0x00F1F3E8)):
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(ctypes.c_int(colorref)), 4)
+    except Exception:
+        pass  # cosmetic only
+
+
+def _create_window(*args, **kwargs):
+    import webview
+
+    w = webview.create_window(*args, **kwargs)
+    w.events.shown += lambda: _tint_title_bar(w)
+    return w
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -65,7 +88,7 @@ class _Api:
 
         if not job_id.isalnum():
             return
-        webview.create_window("fine_ocr - 자세히 · 편집", f"{self._base}/editor?job={job_id}", js_api=self,
+        _create_window("fine_ocr - 자세히 · 편집", f"{self._base}/editor?job={job_id}", js_api=self,
                               width=1400, height=900, min_size=(900, 600))
 
     def open_export(self, path: str, filename: str) -> str:
@@ -119,7 +142,7 @@ def main() -> None:
 
     base_url = f"http://127.0.0.1:{port}"
     api = _Api(base_url)
-    api._window = webview.create_window(
+    api._window = _create_window(
         "fine_ocr", base_url + "/", js_api=api, width=440, height=400, min_size=(360, 340)
     )
     # the installed exe carries assets/icon.ico itself; a source run would show python.exe's icon
