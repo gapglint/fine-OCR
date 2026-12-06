@@ -524,6 +524,11 @@ def _recheck_with_gdi_redraw(job: ExtractionJob) -> None:
                     tbl.recon_canvases.pop((ri, ci), None)
 
 
+# faces drawn from the same design: GDI scores them alike on a noisy page (a JPEG Verdana table read as MS Reference
+# Sans Serif: 0 of 24 re-drawn), so the browser fit tries both
+DESIGN_TWINS = {"verdana": ("MS Reference Sans Serif",), "ms reference sans serif": ("Verdana",)}
+
+
 def _browser_cell(text: str) -> bool:
     return bool(text.strip()) and "\n" not in text and "[?]" not in text and len(text) <= 60
 
@@ -565,7 +570,8 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
         if key not in groups:
             groups[key] = (
                 # the other weight too: a bold header the GDI search read with the regular font
-                list(dict.fromkeys(f for k in keys + [(keys[0][0], 1100 - keys[0][1], keys[0][2])] for f in browser_check.font_candidates(*k))),
+                list(dict.fromkeys(f for k in keys + [(keys[0][0], 1100 - keys[0][1], keys[0][2])]
+                                   for face in (k[0], *DESIGN_TWINS.get(k[0].lower(), ())) for f in browser_check.font_candidates(face, *k[1:]))),
                 [(c.astype(np.int16), tbl.rows[ri][ci].strip(), tbl.lossy) for ri, ci in calib if (c := _text_crop(tbl, ri, ci)) is not None],
             )
     if not plan or job.cancel_event.is_set():
