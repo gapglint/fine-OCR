@@ -49,6 +49,15 @@ TIER1_KOREAN_FONTS = [
     "나눔고딕",
     "NanumGothic",
     "Noto Serif KR",
+    # body faces whose Hangul twins were scanned (browser_check.HANGUL_MIN_PX): a 굴림체 table was read as 나눔고딕
+    "굴림체",
+    "돋움체",
+    "바탕체",
+    "궁서",
+    "궁서체",
+    "HY중고딕",
+    "HY신명조",
+    "HY견명조",
 ]
 
 # Skip non-text icon/symbol fonts during Tier 2 full-system sweep

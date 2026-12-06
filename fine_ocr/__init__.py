@@ -1,6 +1,6 @@
 """fine_ocr v2: Zero-Config, Non-AI, Multi-Font, Korean+English, Zero-Error Table OCR."""
 
-__version__ = "0.3.30"
+__version__ = "0.3.31"
 
 import os as _os
 

@@ -101,7 +101,9 @@ _KO_T = [{0, 1, 2, 3, 24}, {0, 4, 5, 6}, {0, 7, 8, 22, 23, 25}, {8, 9, 10, 11, 1
 # scanned, a reading with Hangul is not confirmed.
 HANGUL_MIN_PX = {"malgun gothic": 10, "맑은 고딕": 10, "batang": 10, "바탕": 10, "gulim": 11, "굴림": 11,
                  "dotum": 11, "돋움": 11, "new gulim": 12, "새굴림": 12, "noto sans kr": 10, "noto serif kr": 10,
-                 "nanumgothic": 10, "나눔고딕": 10,
+                 "nanumgothic": 10, "나눔고딕": 10, "gulimche": 11, "굴림체": 11, "dotumche": 11, "돋움체": 11,
+                 "batangche": 10, "바탕체": 10, "gungsuh": 10, "궁서": 10, "gungsuhche": 10, "궁서체": 10,
+                 "hy중고딕": 10, "hy신명조": 10, "hy견명조": 10,
                  # a Latin face: Edge draws the Hangul with its fallback font, scanned under the Latin name
                  "arial": 10, "segoe ui": 10, "times new roman": 10}
 HANGUL_MIN_PX_BOLD = {"malgun gothic": 10, "맑은 고딕": 10}  # the only bold face scanned
