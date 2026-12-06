@@ -60,6 +60,9 @@ for _c in (0, 50, 100, 150, 200, 300):
     for _g in (1400, 1800, 2200):
         LOOKS[f"c{_c}g{_g}"] = [f"--text-contrast={_c}", f"--text-gamma={_g}"]
 LOOKS["gray"] = ["--disable-lcd-text"]
+# fit_looks: mean |cell - level-mapped default drawing| of the best sized cell. Other-PC captures 0 - 7.5 (contrast
+# 50 / 200, gamma 1400 / 2200, PNG and PDF); a GDI document's resampled pages 7 - 29, 13 of 17 above 13
+TONE_MAX = 10.0
 LOOK_LEADS = range(3)  # calibration cells tried as the first one, at most
 
 
@@ -447,6 +450,22 @@ def no_fringe(crops) -> bool:
     return s.size >= 50 and float(np.percentile(s, 95)) <= 12
 
 
+def _tone_residual(crop: np.ndarray, cb, drawn: np.ndarray, db) -> float:
+    """Mean |crop - g(drawn)| over the ink box, g the best per-channel level-to-level map: another PC's contrast and
+    gamma remap the levels of the same drawing, a resampled or GDI-drawn page also moves where the ink is."""
+    h, w = min(cb[1] - cb[0], db[1] - db[0]) + 2, min(cb[3] - cb[2], db[3] - db[2]) + 2
+    a = crop[max(cb[0] - 1, 0):, max(cb[2] - 1, 0):][:h, :w].astype(np.int64)
+    d = drawn[max(db[0] - 1, 0):, max(db[2] - 1, 0):][:h, :w].astype(np.int64)
+    h, w = min(a.shape[0], d.shape[0]), min(a.shape[1], d.shape[1])
+    a, d = a[:h, :w].reshape(-1, 3), d[:h, :w].reshape(-1, 3)
+    err = 0.0
+    for c in range(3):
+        n = np.bincount(d[:, c], minlength=256)
+        mean = np.bincount(d[:, c], weights=a[:, c], minlength=256) / np.maximum(n, 1)
+        err += float(np.abs(a[:, c] - mean[d[:, c]]).mean())
+    return err / 3
+
+
 def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.ndarray, str]]]]) -> Dict[tuple, List[Font]]:
     """For keys fit_fonts left without a font: a capture from another PC. Per calibration cell, the fonts whose
     default drawing of the reading has the cell's ink box size (+-1: size and scale right, pixels not; a misread
@@ -462,6 +481,7 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
             pairs += [(len(prepared) - 1, (p[2], f, (p[5], p[3]))) for f in fonts]
             owner += [(key, n)] * len(fonts)
     boxes = [_ink_box(p[0], p[1]) for p in prepared]
+    tone: Dict[tuple, float] = {}
 
     def probe(n, dr):
         ci = pairs[n][0]
@@ -469,9 +489,12 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
         # +-1: another contrast moves the faintest edge pixels across the ink threshold
         if prepared[ci][4]:
             dr = [_luma(d) for d in dr]
-        if any(b and abs(b[1] - b[0] - h) <= 1 and abs(b[3] - b[2] - w) <= 1 for b in _boxes(dr, prepared[ci][1])):
+        bs = _boxes(dr, prepared[ci][1])
+        if any(b and abs(b[1] - b[0] - h) <= 1 and abs(b[3] - b[2] - w) <= 1 for b in bs):
             key, cell = owner[n]
             sized.setdefault(key, {}).setdefault(pairs[n][1][1], set()).add(cell)
+            r = min(_tone_residual(prepared[ci][0], boxes[ci], d, b) for d, b in zip(dr, bs) if b)
+            tone[key] = min(r, tone.get(key, r))
 
     render_all(browser, [it for _, it in pairs], PROBE, probe)
     # each sized cell in turn leads the fit (a misread one fits no look); keys fit independently, so all leads share
@@ -483,6 +506,10 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
         gray = no_fringe([c[0] for c in groups[k][1]])  # cells: (crop, text[, lossy])
         fonts = [tuple(f[:4]) + (lk,) for f in fs for lk in LOOKS if lk and (lk == "gray") == gray]
         lossy = any(len(c) > 2 and c[2] for c in groups[k][1])  # JPEG: more misread cells, every sized one leads
+        # no level map turns the default (ClearType) drawing into the cell: no ClearType look will. Grayscale and
+        # JPEG cells differ from it anyway, they keep the search
+        if not gray and not lossy and tone.get(k, 0.0) > TONE_MAX:
+            continue
         for rnd, lead in enumerate(good if lossy else good[:len(LOOK_LEADS)]):
             tries[(k, rnd)] = (fonts, [groups[k][1][lead]] + [c for n, c in enumerate(groups[k][1]) if n != lead])
     fits = fit_fonts(browser, tries) if tries else {}
