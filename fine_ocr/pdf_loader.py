@@ -26,6 +26,7 @@ class PageImage:
     width: int
     height: int
     embedded_text: str = ""
+    jpeg_quality: Optional[int] = None  # estimated from the luminance quantization table (JPEG only)
 
 
 def unmapped_text_reason(text: str) -> Optional[str]:
@@ -86,6 +87,29 @@ class PageContent:
     image_hfrac: float = 1.0
 
 
+# IJG (libjpeg) quality-50 luminance table; a file's table is this scaled by 5000/q (q < 50) or 200 - 2q (q >= 50)
+_IJG_LUMA = [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
+             14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+             49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99]
+
+
+def jpeg_quality(img: Image.Image) -> Optional[int]:
+    """The IJG quality a JPEG's luminance table matches best (None: not a JPEG). Tables are stored in zigzag
+    order by PIL, the reference too when compared as sorted values: the scale is what matters."""
+    tables = getattr(img, "quantization", None)
+    if img.format != "JPEG" or not tables or 0 not in tables:
+        return None
+    t = sorted(tables[0])
+    best = None
+    for q in range(1, 101):
+        sc = 5000 / q if q < 50 else 200 - 2 * q
+        ref = sorted(max(1, min(255, int((v * sc + 50) // 100))) for v in _IJG_LUMA)
+        err = sum(abs(a - b) for a, b in zip(t, ref))
+        if best is None or err < best[0]:
+            best = (err, q)
+    return best[1]
+
+
 class PDFImageLoader:
     """Context manager supporting PDFs (both vector-text & raster) and standalone image files."""
 
@@ -138,7 +162,8 @@ class PDFImageLoader:
         if self.is_image_file:
             if page_num != 1:
                 return None
-            pil_img = Image.open(self.path).convert("RGB")
+            raw = Image.open(self.path)
+            pil_img = raw.convert("RGB")
             rgb = np.array(pil_img, dtype=np.uint8)
             ext = os.path.splitext(self.path)[1].lstrip(".").lower()
             return PageImage(
@@ -147,6 +172,7 @@ class PDFImageLoader:
                 ext=ext,
                 width=rgb.shape[1],
                 height=rgb.shape[0],
+                jpeg_quality=jpeg_quality(raw),
             )
 
         embedded_text, imgs, _ = self._page_text_and_images(page_num)
@@ -170,6 +196,7 @@ class PDFImageLoader:
             width=rgb.shape[1],
             height=rgb.shape[0],
             embedded_text=embedded_text,
+            jpeg_quality=jpeg_quality(pil_img),
         )
 
     def get_page_content(self, page_num: int) -> PageContent:

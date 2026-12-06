@@ -84,7 +84,7 @@ class WebTableData:
     layout: Any = None  # original structure: {"rows", "cols", "cells": [{r, c, rs, cs, text, verified, header}]}
     pos: tuple = (0.0, 0.0, 1.0, 0.0)  # (x0, top, x1, bottom) as page shares: where the Word rebuild puts it
     redrawn: set = field(default_factory=set)  # (row, col) cells a browser re-draw reproduced
-    lossy: bool = False  # the page image is JPEG: the browser re-draw compares luma with a guard band
+    lossy: int = 0  # the page image is JPEG: the browser re-draw's luma tolerance for its quality (0: lossless)
 
     def audit_count(self) -> int:
         # every unverified cell, also ones with no text (ink no font could reproduce)
@@ -939,7 +939,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             reasons=[[list(d.audit_reasons) for d in dr] for dr in details],
                             elapsed_ms=elapsed,
                             page_rgb=content.image.rgb,
-                            lossy=content.image.ext in LOSSY_FORMATS,
+                            lossy=browser_check.lossy_tol(content.image.jpeg_quality) if content.image.ext in LOSSY_FORMATS else 0,
                             cell_bboxes=bboxes,
                             obs_canvases=obs_map,
                             recon_canvases=rec_map,

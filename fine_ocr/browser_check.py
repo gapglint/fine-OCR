@@ -24,7 +24,14 @@ from PIL import Image
 
 PHASES = 64  # Chromium lays text out in 1/64 px units: every start position within a device pixel
 PROBE = (0, 16, 32, 48)  # first pass: the ink box size barely depends on the phase
-LOSSY_GUARD = 20  # a lossy cell: another reading within PIX_TOL + this blocks a unique match (JPEG q90 luma noise <= 14)
+# A lossy (JPEG) cell is compared in luma within a tolerance set by the file's quality, and another reading within
+# twice that blocks a unique match. Worst luma noise on drawn text: q90 16, q85 28, q80 35, q75 39, q70 48, q60 70.
+# Latin look-alikes outside look_alikes: none within 80 (10 fonts); Hangul: see HANGUL_MIN_PX_LOSSY.
+LOSSY_TOL = ((90, 20), (75, 40))  # (lowest quality, tolerance); below 75 or unknown: 20, nearly all left to review
+
+
+def lossy_tol(quality: Optional[int]) -> int:
+    return next((t for q, t in LOSSY_TOL if quality is not None and quality >= q), LOSSY_TOL[0][1])
 PIX_TOL = 20  # per channel; the same page drawn by headless and windowed Edge differs by <= 6
 INK = 60  # |pixel - background| summed over RGB: ink, as in the web cell crops
 SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)  # Windows display scaling
@@ -93,12 +100,19 @@ _KO_T = [{0, 1, 2, 3, 24}, {0, 4, 5, 6}, {0, 7, 8, 22, 23, 25}, {8, 9, 10, 11, 1
 # Below it (Gulim / Dotum 10 px draw embedded bitmaps: different syllables, identical pixels) and in faces never
 # scanned, a reading with Hangul is not confirmed.
 HANGUL_MIN_PX = {"malgun gothic": 10, "맑은 고딕": 10, "batang": 10, "바탕": 10, "gulim": 11, "굴림": 11,
-                  "dotum": 11, "돋움": 11}
-HANGUL_MIN_PX_LOSSY = {"malgun gothic": 12, "맑은 고딕": 12}  # the same scan in luma at PIX_TOL + LOSSY_GUARD
+                 "dotum": 11, "돋움": 11, "new gulim": 12, "새굴림": 12, "noto sans kr": 10, "noto serif kr": 10,
+                 "nanumgothic": 10, "나눔고딕": 10,
+                 # a Latin face: Edge draws the Hangul with its fallback font, scanned under the Latin name
+                 "arial": 10, "segoe ui": 10, "times new roman": 10}
+HANGUL_MIN_PX_BOLD = {"malgun gothic": 10, "맑은 고딕": 10}  # the only bold face scanned
+# the same scan in luma within 40 (twice the quality-90 tolerance); within 80 Malgun Gothic 13 px has twins outside
+# _hangul_alikes (뭊 / 믗), so Hangul on a page with the wider tolerance stays in review
+HANGUL_MIN_PX_LOSSY = {"malgun gothic": 12, "맑은 고딕": 12}
 
 
-def _hangul_unproven(text: str, font: Font, lossy: bool = False) -> bool:
-    least = (HANGUL_MIN_PX_LOSSY if lossy else HANGUL_MIN_PX).get(font[0].lower(), 1e9)
+def _hangul_unproven(text: str, font: Font, lossy: int = 0) -> bool:
+    table = {} if lossy > LOSSY_TOL[0][1] else HANGUL_MIN_PX_LOSSY if lossy else HANGUL_MIN_PX_BOLD if font[1] >= 600 else HANGUL_MIN_PX
+    least = table.get(font[0].lower(), 1e9)
     return any("가" <= ch <= "힣" for ch in text) and font[2] * font[3] < least
 
 
@@ -300,8 +314,8 @@ def _max_diff(crop: np.ndarray, bg, drawn: np.ndarray) -> Optional[int]:
     return int(np.abs(crop[a[0] - 1 : a[1] + 1, a[2] - 1 : a[3] + 1] - drawn[b[0] - 1 : b[1] + 1, b[2] - 1 : b[3] + 1]).max())
 
 
-def match_error(crop: np.ndarray, bg, drawn: np.ndarray) -> Optional[float]:
-    """Mean |diff| (0..255) when `drawn` reproduces `crop` within PIX_TOL everywhere around the ink, else None."""
+def match_error(crop: np.ndarray, bg, drawn: np.ndarray, tol: int = PIX_TOL) -> Optional[float]:
+    """Mean |diff| (0..255) when `drawn` reproduces `crop` within tol everywhere around the ink, else None."""
     a, b = _ink_box(crop, bg), _ink_box(drawn, bg)
     if a is None or b is None or (a[1] - a[0], a[3] - a[2]) != (b[1] - b[0], b[3] - b[2]):
         return None
@@ -309,7 +323,7 @@ def match_error(crop: np.ndarray, bg, drawn: np.ndarray) -> Optional[float]:
             or b[1] >= drawn.shape[0] or b[3] >= drawn.shape[1]:
         return None  # one background pixel around the ink on every side is compared too
     d = np.abs(crop[a[0] - 1 : a[1] + 1, a[2] - 1 : a[3] + 1] - drawn[b[0] - 1 : b[1] + 1, b[2] - 1 : b[3] + 1])
-    return float(d.mean()) if d.max() <= PIX_TOL else None
+    return float(d.mean()) if d.max() <= tol else None
 
 
 def _boxes(drawings: List[np.ndarray], bg) -> List[Optional[Tuple[int, int, int, int]]]:
@@ -329,8 +343,8 @@ def _boxes(drawings: List[np.ndarray], bg) -> List[Optional[Tuple[int, int, int,
 def _matches(browser: str, pairs: List[Tuple[int, Item]], prepared, near: Optional[set] = None) -> Dict[int, float]:
     """pairs: (cell index, item) -> {pair index: mean error} for items some phase reproduces.
     Probe phases first; all 64 only for items whose ink box height fits and width is within a pixel.
-    Lossy cells (JPEG) are compared in luma; `near` gets the pairs a lossy cell's drawing comes within
-    PIX_TOL + LOSSY_GUARD of (a reading that close blocks another one's unique match)."""
+    Lossy cells (JPEG) are compared in luma within their tolerance; `near` gets the pairs a lossy cell's drawing
+    comes within twice that of (a reading that close blocks another one's unique match)."""
     cell_box = [_ink_box(p[0], p[1]) for p in prepared]
 
     def look_as(ci, dr):
@@ -357,11 +371,11 @@ def _matches(browser: str, pairs: List[Tuple[int, Item]], prepared, near: Option
         crop, bg = prepared[ci][:2]
         dr = look_as(ci, dr)
         want = size(cell_box[ci])
-        errs = [e for d, b in zip(dr, _boxes(dr, bg)) if b and size(b) == want and (e := match_error(crop, bg, d)) is not None]
+        errs = [e for d, b in zip(dr, _boxes(dr, bg)) if b and size(b) == want and (e := match_error(crop, bg, d, prepared[ci][4] or PIX_TOL)) is not None]
         if errs:
             out[n] = min(errs)
         if near is not None and prepared[ci][4] and any(
-                b and size(b) == want and (m := _max_diff(crop, bg, d)) is not None and m <= PIX_TOL + LOSSY_GUARD
+                b and size(b) == want and (m := _max_diff(crop, bg, d)) is not None and m <= 2 * prepared[ci][4]
                 for d, b in zip(dr, _boxes(dr, bg))):
             near.add(n)
 
@@ -382,17 +396,17 @@ def text_colour(crop: np.ndarray) -> Tuple[int, int, int]:
     return (0, 0, 0) if int(c.sum()) <= 24 else tuple(int(v) for v in c)
 
 
-def _prepare(crop: np.ndarray, text: str, lossy: bool = False):
-    """(compared crop, its background, text, text colour, lossy, drawing background); a lossy (JPEG) crop is
-    compared in luma, its colours are read and drawn from the original."""
+def _prepare(crop: np.ndarray, text: str, lossy: int = 0):
+    """(compared crop, its background, text, text colour, lossy tolerance or 0, drawing background); a lossy (JPEG)
+    crop is compared in luma, its colours are read and drawn from the original. lossy True means 20 (quality 90)."""
     bg = background(crop)
     ok = bool(text) and _ink_box(crop, bg) is not None and np.abs(crop - np.asarray(bg, np.int16)).sum(axis=2).max() > 300
     if not ok:
         return None  # needs dark ink on a light background
     if not lossy:
-        return (crop, bg, text, text_colour(crop), False, bg)
+        return (crop, bg, text, text_colour(crop), 0, bg)
     lc = _luma(crop)
-    return (lc, background(lc), text, text_colour(crop), True, bg)
+    return (lc, background(lc), text, text_colour(crop), int(lossy) if lossy is not True else LOSSY_TOL[0][1], bg)
 
 
 def _fit_hits(browser: str, groups) -> Dict[tuple, Dict[Font, set]]:
@@ -525,12 +539,12 @@ def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> Lis
     pixels in one of the cell's fitted fonts; False when checked but none or several do; None when the cell cannot
     be checked (no fitted font, no dark ink). Cells nothing reproduces get a second round with bigger misreads
     (more_alikes); a single swap that twins with the reading was already seen in the first. All cells share the
-    same browser launches. A cell may carry a 4th element, lossy (JPEG page): compared in luma, and a reading that
-    comes within PIX_TOL + LOSSY_GUARD blocks another's unique match (the truth among the candidates, its JPEG
+    same browser launches. A cell may carry a 4th element, lossy (JPEG page: its tolerance): compared in luma, and a
+    reading that comes within twice the tolerance blocks another's unique match (the truth among the candidates, its JPEG
     noise pushed past PIX_TOL, cannot let a look-alike through)."""
     prepared, where = [], []
     for ci, (crop, text, fonts, *lossy) in enumerate(cells):
-        p = _prepare(crop, text, bool(lossy and lossy[0])) if fonts else None
+        p = _prepare(crop, text, lossy[0] if lossy else 0) if fonts else None
         if p is not None:
             prepared.append(p)
             where.append(ci)
