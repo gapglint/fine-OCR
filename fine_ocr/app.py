@@ -120,7 +120,7 @@ def main() -> None:
     base_url = f"http://127.0.0.1:{port}"
     api = _Api(base_url)
     api._window = webview.create_window(
-        "fine_ocr", base_url + "/", js_api=api, width=440, height=380, min_size=(360, 320)
+        "fine_ocr", base_url + "/", js_api=api, width=440, height=400, min_size=(360, 340)
     )
     webview.start()
     server.should_exit = True
