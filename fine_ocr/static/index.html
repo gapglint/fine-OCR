@@ -769,6 +769,18 @@ function esc(s) {
 
 window.addEventListener('keydown', e => { if (e.key === 'F8') { e.preventDefault(); jumpNextAudit(); } });
 initInfo();
+(async () => {  // opened from the small window: show its job instead of starting a new one
+  const id = new URLSearchParams(location.search).get('job');
+  if (!id) return;
+  const st = await (await fetch(`/api/jobs/${id}`)).json();
+  if (st.error) return;
+  currentJobId = id;
+  selectedFile = { name: st.filename || 'tables' };
+  document.getElementById('fileNameLbl').textContent = selectedFile.name;
+  document.getElementById('btnStop').disabled = !['queued', 'running'].includes(st.status);
+  pollTimer = setInterval(pollJob, 450);
+  pollJob();
+})();
 </script>
 </body>
 </html>

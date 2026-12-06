@@ -994,8 +994,13 @@ def _run_job_thread(job: ExtractionJob) -> None:
 
 # ------------------------------------------------------------------ Routes
 async def homepage(request: Request) -> Response:
-    index_path = os.path.join(STATIC_DIR, "index.html")
-    return FileResponse(index_path, media_type="text/html; charset=utf-8")
+    """Small window: drop / paste, progress, Excel로 열기 · 저장."""
+    return FileResponse(os.path.join(STATIC_DIR, "simple.html"), media_type="text/html; charset=utf-8")
+
+
+async def editor_page(request: Request) -> Response:
+    """Full editor (cell review, other formats); /editor?job=<id> opens a job started in the small window."""
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"), media_type="text/html; charset=utf-8")
 
 
 async def api_info(request: Request) -> JSONResponse:
@@ -1331,6 +1336,7 @@ async def api_export(request: Request) -> Response:
 app = Starlette(
     routes=[
         Route("/", homepage),
+        Route("/editor", editor_page),
         Route("/api/info", api_info),
         Route("/api/extract", api_extract, methods=["POST"]),
         Route("/api/jobs/{job_id}", api_job_status),

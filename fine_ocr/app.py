@@ -59,6 +59,15 @@ class _Api:
         os.startfile(USER_FONT_DIR)
         return USER_FONT_DIR
 
+    def open_editor(self, job_id: str) -> None:
+        """자세히 · 편집: the full editor in its own large window, on the job the small window started."""
+        import webview
+
+        if not job_id.isalnum():
+            return
+        webview.create_window("fine_ocr - 자세히 · 편집", f"{self._base}/editor?job={job_id}", js_api=self,
+                              width=1400, height=900, min_size=(900, 600))
+
     def open_export(self, path: str, filename: str) -> str:
         """Excel로 열기: write to the per-user 'opened' folder and open with the default app (no Save As)."""
         if not path.startswith("/api/jobs/"):
@@ -111,7 +120,7 @@ def main() -> None:
     base_url = f"http://127.0.0.1:{port}"
     api = _Api(base_url)
     api._window = webview.create_window(
-        "fine_ocr", base_url + "/", js_api=api, width=1400, height=900, min_size=(900, 600)
+        "fine_ocr", base_url + "/", js_api=api, width=440, height=380, min_size=(360, 320)
     )
     webview.start()
     server.should_exit = True
