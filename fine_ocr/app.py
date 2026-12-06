@@ -122,7 +122,9 @@ def main() -> None:
     api._window = webview.create_window(
         "fine_ocr", base_url + "/", js_api=api, width=440, height=400, min_size=(360, 340)
     )
-    webview.start()
+    # the installed exe carries assets/icon.ico itself; a source run would show python.exe's icon
+    dev_icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "icon.ico")
+    webview.start(icon=dev_icon if not getattr(sys, "frozen", False) and os.path.isfile(dev_icon) else None)
     server.should_exit = True
     # uploaded files and exports are private user data: don't leave copies in %TEMP%
     from .web import JOBS
