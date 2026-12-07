@@ -38,6 +38,9 @@ def _remove_old_opened(max_age_s: float = 86400) -> None:
             pass  # still open in Excel: try again next start
 
 
+SMALL_SIZE, WIDE_SIZE = (440, 400), (1180, 720)
+
+
 def _tint_title_bar(window) -> None:
     """Windows 11: paint the native title bar in the header's dark teal so bar and header read as one strip.
     Snap, resize and the system buttons stay native. Older Windows ignores the attributes."""
@@ -82,13 +85,18 @@ class _Api:
         os.startfile(USER_FONT_DIR)
         return USER_FONT_DIR
 
+    def set_wide(self, wide: bool) -> None:
+        """자세히: widen the small window to the right for the table preview, 접기: back to the small size."""
+        if self._window is not None:
+            self._window.resize(*(WIDE_SIZE if wide else SMALL_SIZE))
+
     def open_editor(self, job_id: str) -> None:
-        """자세히 · 편집: the full editor in its own large window, on the job the small window started."""
+        """전체 편집: the full editor in its own large window, on the job the small window started."""
         import webview
 
         if not job_id.isalnum():
             return
-        _create_window("fine_ocr - 자세히 · 편집", f"{self._base}/editor?job={job_id}", js_api=self,
+        _create_window("fine_ocr - 전체 편집", f"{self._base}/editor?job={job_id}", js_api=self,
                               width=1400, height=900, min_size=(900, 600))
 
     def open_export(self, path: str, filename: str) -> str:
@@ -143,7 +151,7 @@ def main() -> None:
     base_url = f"http://127.0.0.1:{port}"
     api = _Api(base_url)
     api._window = _create_window(
-        "fine_ocr", base_url + "/", js_api=api, width=440, height=400, min_size=(360, 340)
+        "fine_ocr", base_url + "/", js_api=api, width=SMALL_SIZE[0], height=SMALL_SIZE[1], min_size=(360, 340)
     )
     # the installed exe carries assets/icon.ico itself; a source run would show python.exe's icon
     dev_icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "icon.ico")

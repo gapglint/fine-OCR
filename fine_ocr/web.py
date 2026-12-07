@@ -97,7 +97,20 @@ class WebTableData:
         # cells that carry content: text, or ink that went to review unread
         return sum(1 for r, vr in zip(self.rows, self.verified) for t, ok in zip(r, vr) if t or not ok)
 
+    def table_box(self) -> Optional[List[int]]:
+        """Page pixels of the whole table: data cells plus the header rows above them, with a small margin."""
+        if self.page_rgb is None or not self.cell_bboxes:
+            return None
+        bs = [b for row in self.cell_bboxes for b in row]
+        top = min(b[1] for b in bs)
+        if self.grid is not None and getattr(self.grid, "h_lines", None):
+            top = min(top, int(self.grid.h_lines[0]))
+        h, w = self.page_rgb.shape[:2]
+        m = 6
+        return [max(0, min(b[0] for b in bs) - m), max(0, top - m), min(w, max(b[2] for b in bs) + m), min(h, max(b[3] for b in bs) + m)]
+
     def to_summary_dict(self, global_idx: int) -> Dict[str, Any]:
+        self.sync_layout()
         return {
             "idx": global_idx,
             "page": self.page,
@@ -112,6 +125,7 @@ class WebTableData:
             "elapsed_ms": round(self.elapsed_ms, 1),
             "has_image": self.page_rgb is not None,
             "cell_bboxes": self.cell_bboxes,
+            "table_box": self.table_box(),
             "font_fit": round(self.font_fit, 3),
             "layout": self.layout,
             "rows": self.rows,
@@ -121,7 +135,38 @@ class WebTableData:
             "reasons": self.reasons,
         }
 
+    def sync_layout(self) -> None:
+        """Data cells of the recovered layout take their text / verified state from rows (where edits land)."""
+        for cell in (self.layout or {}).get("cells", []):
+            drs = cell.get("drs")
+            if drs and drs[0] < len(self.rows) and cell["c"] < len(self.rows[drs[0]]):
+                cell["text"] = self.rows[drs[0]][cell["c"]]
+                cell["verified"] = bool(self.verified[drs[0]][cell["c"]])
+
+    def split_merged(self, ri: int, ci: int, texts: List[str]) -> bool:
+        """칸 나누기: the merged data cell anchored at (ri, ci) becomes its grid cells again, with the user's texts."""
+        cells = (self.layout or {}).get("cells", [])
+        for k, cell in enumerate(cells):
+            drs = cell.get("drs") or []
+            if drs[:1] == [ri] and cell["c"] == ci and cell.get("boxes") and (cell["rs"] > 1 or cell["cs"] > 1):
+                n = len(drs) * cell["cs"]
+                if len(texts) != n or len(cell["boxes"]) != n:
+                    return False
+                parts = []
+                for i, di in enumerate(drs):
+                    for j in range(cell["cs"]):
+                        t, b = texts[i * cell["cs"] + j], cell["boxes"][i * cell["cs"] + j]
+                        self.rows[di][ci + j], self.verified[di][ci + j], self.reasons[di][ci + j] = t, True, []
+                        if self.cell_bboxes:
+                            self.cell_bboxes[di][ci + j] = list(b)
+                        parts.append({"r": cell["r"] + i, "c": ci + j, "rs": 1, "cs": 1, "text": t, "verified": True,
+                                      "header": False, "drs": [di]})
+                cells[k:k + 1] = parts
+                return True
+        return False
+
     def to_export_dict(self) -> Dict[str, Any]:
+        self.sync_layout()
         return {
             "page": self.page,
             "table_idx": self.table_idx,
@@ -273,6 +318,7 @@ def _apply_layout(tbl: WebTableData) -> None:
     flat = [st.ink_rgb for _, _, lines in plan if lines for st in lines]
     read = iter(tbl.decoder.decode_lines(flat) if flat else [])
     for g, rows_here, lines in plan:
+        boxes = None
         if lines is None:
             text, ok = tbl.rows[rows_here[0]][g.c0], tbl.verified[rows_here[0]][g.c0]
         else:
@@ -280,24 +326,45 @@ def _apply_layout(tbl: WebTableData) -> None:
             merged = _merge_line_results([r for r in res if r.text or not r.verified], "")
             text, ok = merged.text, merged.verified
             if rows_here:  # merged data cell: the top-left grid cell carries it, the covered ones are empty
+                if tbl.cell_bboxes and (len(rows_here) > 1 or g.c1 - g.c0 > 1):
+                    # the anchor's box spans the merged region: review zoom and page highlight show all its text
+                    boxes = [tbl.cell_bboxes[di][c] for di in rows_here for c in range(g.c0, g.c1)]
+                    tbl.cell_bboxes[rows_here[0]][g.c0] = [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                                                          max(b[2] for b in boxes), max(b[3] for b in boxes)]
                 for di in rows_here:
                     for c in range(g.c0, g.c1):
                         first = di == rows_here[0] and c == g.c0
                         tbl.rows[di][c] = text if first else ""
                         tbl.verified[di][c] = ok if first else True
                         tbl.reasons[di][c] = list(merged.audit_reasons) if first else []
-        cells.append({"r": g.r0, "c": g.c0, "rs": g.r1 - g.r0, "cs": g.c1 - g.c0,
-                      "text": text, "verified": bool(ok), "header": g.is_header})
+        cell = {"r": g.r0, "c": g.c0, "rs": g.r1 - g.r0, "cs": g.c1 - g.c0,
+                "text": text, "verified": bool(ok), "header": g.is_header}
+        if rows_here:  # data rows under this cell: edits to tbl.rows reach the export through them (_sync_layout)
+            cell["drs"] = rows_here
+            if boxes:
+                cell["boxes"] = boxes  # the grid cells' own boxes, row-major: 칸 나누기 restores them
+        cells.append(cell)
     tbl.layout = {"rows": len(ys) - 1, "cols": len(xs) - 1, "cells": cells,
                   "col_px": [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]}
-    heads = [x for x in cells if x["header"]]
-    if heads:  # column name = header texts over that column, top to bottom
-        names = []
-        for c in range(len(xs) - 1):
-            over = sorted((x for x in heads if x["c"] <= c < x["c"] + x["cs"]), key=lambda x: x["r"])
-            name = " / ".join(x["text"].replace("\n", " ") for x in over if x["text"]) or f"Col_{c + 1}"
-            names.append(name if all(x["verified"] for x in over) else f"{name} [?]")
-        tbl.columns = names
+    _column_names(tbl)
+
+
+def _headers_over(tbl: WebTableData, c: int) -> list:
+    """Header cells of the layout covering column c, top to bottom."""
+    heads = [x for x in (tbl.layout or {}).get("cells", []) if x["header"]]
+    return sorted((x for x in heads if x["c"] <= c < x["c"] + x["cs"]), key=lambda x: x["r"])
+
+
+def _column_names(tbl: WebTableData) -> None:
+    """Column name = header texts over that column, top to bottom; ' [?]' while any of them is unproven."""
+    if not any(x["header"] for x in tbl.layout["cells"]):
+        return
+    names = []
+    for c in range(tbl.layout["cols"]):
+        over = _headers_over(tbl, c)
+        name = " / ".join(x["text"].replace("\n", " ") for x in over if x["text"]) or f"Col_{c + 1}"
+        names.append(name if all(x["verified"] for x in over) else f"{name} [?]")
+    tbl.columns = names
 
 
 def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
@@ -1153,6 +1220,10 @@ async def api_page_image(request: Request) -> Response:
         except Exception:
             pass
 
+    box = tbl.table_box() if request.query_params.get("crop") == "1" else None
+    if box:  # the table only (small window's side panel)
+        im = im.crop(tuple(box))
+
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return Response(buf.getvalue(), media_type="image/png")
@@ -1240,6 +1311,48 @@ async def api_edit_cell(request: Request) -> JSONResponse:
                         other.reasons[r2][c2] = []
                         applied += 1
     return JSONResponse({"ok": True, "audit_count": tbl.audit_count(), "applied_identical": applied})
+
+
+async def api_edit_header(request: Request) -> JSONResponse:
+    """Column name checked by the user: {table_idx, col, text}. 'A / B' gives each header level its own text
+    when the level count matches; otherwise the whole text goes to the lowest header cell."""
+    job = JOBS.get(request.path_params["job_id"])
+    if job is None:
+        return JSONResponse({"error": "Job not found"}, status_code=404)
+    body = await request.json()
+    tidx, c, text = int(body["table_idx"]), int(body["col"]), str(body["text"])
+    if not (0 <= tidx < len(job.tables)):
+        return JSONResponse({"error": "Invalid table index"}, status_code=400)
+    tbl = job.tables[tidx]
+    over = _headers_over(tbl, c)
+    if not over:
+        return JSONResponse({"error": "머리글이 없는 열"}, status_code=400)
+    named = [x for x in over if x["text"]]
+    parts = [t.strip() for t in text.split(" / ")]
+    if len(over) > 1 and len(parts) == len(named):
+        for x, t in zip(named, parts):
+            x["text"] = t
+    else:
+        over[-1]["text"] = text
+    for x in over:
+        x["verified"] = True
+    _column_names(tbl)
+    return JSONResponse({"ok": True, "columns": tbl.columns})
+
+
+async def api_split_cell(request: Request) -> JSONResponse:
+    """칸 나누기: {table_idx, row, col, texts: [one per grid cell, row-major]} for a merged data cell."""
+    job = JOBS.get(request.path_params["job_id"])
+    if job is None:
+        return JSONResponse({"error": "Job not found"}, status_code=404)
+    body = await request.json()
+    tidx = int(body["table_idx"])
+    if not (0 <= tidx < len(job.tables)):
+        return JSONResponse({"error": "Invalid table index"}, status_code=400)
+    tbl = job.tables[tidx]
+    if not tbl.split_merged(int(body["row"]), int(body["col"]), [str(t) for t in body["texts"]]):
+        return JSONResponse({"error": "병합 셀이 아니거나 칸 수가 맞지 않음"}, status_code=400)
+    return JSONResponse({"ok": True, "audit_count": tbl.audit_count()})
 
 
 def _text_crop(tbl: WebTableData, ri: int, ci: int) -> Optional[np.ndarray]:
@@ -1344,6 +1457,8 @@ app = Starlette(
         Route("/api/jobs/{job_id}/page_image/{tidx:int}", api_page_image),
         Route("/api/jobs/{job_id}/cell_zoom/{tidx:int}/{row:int}/{col:int}", api_cell_zoom),
         Route("/api/jobs/{job_id}/cell", api_edit_cell, methods=["PATCH"]),
+        Route("/api/jobs/{job_id}/split", api_split_cell, methods=["POST"]),
+        Route("/api/jobs/{job_id}/header", api_edit_header, methods=["PATCH"]),
         Route("/api/jobs/{job_id}/font_sample/{tidx:int}", api_font_sample),
         Route("/api/jobs/{job_id}/export/{fmt}", api_export),
     ]

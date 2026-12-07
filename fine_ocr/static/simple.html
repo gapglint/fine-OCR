@@ -4,21 +4,26 @@
 <meta charset="utf-8">
 <title>fine_ocr</title>
 <style>
-  /* Simple window: drop / paste → progress → Excel로 열기 · 저장. The full editor (index.html) opens from 자세히 · 편집 */
+  /* Small window: drop / paste → progress → Excel로 열기 · 저장. 자세히 widens the window to the right with the
+     converted table: click an orange cell, compare with the original, fix. The full editor (index.html) is one click further. */
   :root {
-    --bg: #ffffff; --fg: #14211f; --muted: #5f716e; --line: #d5dfdf;
+    --bg: #ffffff; --fg: #14211f; --muted: #5f716e; --line: #d5dfdf; --sunken: #f5f8f8;
     --accent: #0f766e; --accent-hover: #0b5e58; --accent-soft: #e0f2ef;
-    --ok: #15803d; --warn: #c2410c; --warn-bg: #fff1e6;
+    --ok: #15803d; --warn: #c2410c; --warn-bg: #fff1e6; --sel: #b91c1c;
     --font-ui: 'Malgun Gothic', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+    --font-data: 'Cascadia Mono', Consolas, 'D2Coding', 'Malgun Gothic', monospace;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #13201e; --fg: #dfeae8; --muted: #8fa6a2; --line: #263a37; --accent: #2dd4bf; --accent-hover: #5eead4;
-      --accent-soft: #123b36; --ok: #4ade80; --warn: #fb923c; --warn-bg: #3a2010; color-scheme: dark; }
+    :root { --bg: #13201e; --fg: #dfeae8; --muted: #8fa6a2; --line: #263a37; --sunken: #182826; --accent: #2dd4bf;
+      --accent-hover: #5eead4; --accent-soft: #123b36; --ok: #4ade80; --warn: #fb923c; --warn-bg: #3a2010; --sel: #f87171;
+      color-scheme: dark; }
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
-  body { font-family: var(--font-ui); font-size: 13px; background: var(--bg); color: var(--fg);
-    display: flex; flex-direction: column; padding: 16px; gap: 12px; user-select: none; }
+  body { font-family: var(--font-ui); font-size: 13px; background: var(--bg); color: var(--fg); display: flex; }
+  .left { flex: 1; display: flex; flex-direction: column; padding: 16px; gap: 12px; user-select: none; min-width: 0; }
+  body.wide .left { flex: 0 0 420px; border-right: 1px solid var(--line); }
+  .right { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 16px; gap: 10px; }
   .drop { flex: 1; border: 2px dashed var(--accent); background: var(--accent-soft); border-radius: 10px; cursor: pointer;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; padding: 12px; }
   .drop svg { width: 34px; height: 34px; color: var(--accent); margin-bottom: 4px; }
@@ -31,22 +36,40 @@
   .info { display: flex; flex-direction: column; gap: 6px; }
   .file { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; position: relative; }
-  .bar i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); transition: width .3s; }
+  .bar i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); }
   .bar.busy i { width: 30%; animation: slide 1.1s ease-in-out infinite; }
   @keyframes slide { from { left: -30%; } to { left: 100%; } }
   .status { color: var(--muted); min-height: 1.3em; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
   .status.warn { color: var(--warn); }
   .status.ok { color: var(--ok); }
   .row { display: flex; gap: 8px; align-items: center; }
-  button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; }
+  button, select, input { font: inherit; color: var(--fg); }
+  button { padding: 8px 14px; border-radius: 6px; border: 1px solid var(--line); background: transparent; cursor: pointer; }
   button:disabled { opacity: .45; cursor: default; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 700; flex: 1; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 700; }
+  .left button.primary { flex: 1; }
   button.primary:hover:not(:disabled) { background: var(--accent-hover); }
   button.plain { color: var(--muted); }
+  button.small { padding: 5px 10px; }
+  select { padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); }
+  .grow { flex: 1; }
+  .hint { color: var(--muted); }
+  .grid-wrap { flex: 1; overflow: auto; border: 1px solid var(--line); border-radius: 6px; min-height: 0; }
+  table { border-collapse: collapse; font-family: var(--font-data); font-size: 12px; }
+  th, td { border: 1px solid var(--line); padding: 4px 8px; white-space: pre; text-align: left; }
+  th { background: var(--sunken); position: sticky; top: 0; font-family: var(--font-ui); }
+  td, th { cursor: pointer; }
+  td.audit, th.audit { background: var(--warn-bg); color: var(--warn); font-weight: 700; }
+  td.sel, th.sel { outline: 2px solid var(--sel); outline-offset: -2px; }
+  .label { font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: -4px; }
+  .orig-wrap { flex: 1; overflow: auto; border: 1px solid var(--line); border-radius: 6px; min-height: 0; background: #fff; }
+  .orig-wrap img { display: block; cursor: crosshair; }
+  .check input { flex: 1; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); font-family: var(--font-data); }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
+<div class="left">
   <label class="drop" id="drop">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4M7 9l5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
     <b>PDF · 표 이미지를 끌어다 놓기</b>
@@ -62,11 +85,37 @@
   <div class="row" id="doneRow" hidden>
     <button id="btnOpen" class="primary" onclick="openXlsx()">Excel로 열기</button>
     <button id="btnSave" onclick="saveXlsx()">저장</button>
-    <button id="btnEditor" class="plain" onclick="openEditor()" title="셀을 원본과 나란히 보며 고치기 · 다른 형식 저장">자세히</button>
+    <button id="btnMore" class="plain" onclick="toggleWide()" title="변환된 표를 옆에 펼쳐 보고 주황 셀을 원본과 비교해 고치기">자세히 ▸</button>
   </div>
+</div>
+<div class="right" id="right" hidden>
+  <div class="row">
+    <select id="tblSel" onchange="pickTable(+this.value)"></select>
+    <span class="hint grow" id="tblInfo"></span>
+    <button class="small" id="btnNext" onclick="nextAudit()">다음 확인 셀</button>
+    <button class="small plain" onclick="openEditor()" title="원본 페이지 · 차이 그림 · Word · CSV 등 다른 형식">전체 편집 창</button>
+  </div>
+  <div class="label" id="origLabel">원본 (빨간 테두리 = 고른 셀)</div>
+  <div class="orig-wrap" id="origWrap"><img id="orig" alt="원본 표"></div>
+  <div class="label">변환 결과 (주황 = 원본과 확인할 셀)</div>
+  <div class="grid-wrap" id="grid"></div>
+  <div class="row check" id="check" hidden>
+    <span class="hint" id="cellInfo"></span>
+    <input id="cellInput" placeholder="원본과 다르면 고쳐 쓰고 Enter (줄바꿈은 \n)">
+    <button class="small" id="btnSplit" hidden onclick="startSplit()" title="원본에서 두 칸 이상인데 한 칸으로 읽힌 경우">칸 나누기</button>
+    <button class="primary small" onclick="confirmCell()">확인 (Enter)</button>
+  </div>
+  <div class="row check" id="splitRow" hidden>
+    <span class="hint">칸마다 원본 값</span>
+    <span class="row grow" id="splitInputs"></span>
+    <button class="small" onclick="pickCell(cell.r, cell.c)">취소</button>
+    <button class="primary small" onclick="confirmSplit()">나누기 (Enter)</button>
+  </div>
+</div>
 <script>
-let jobId = null, fileName = '', timer = null;
+let jobId = null, fileName = '', timer = null, tables = [], ti = 0, cell = null;
 const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function setStatus(text, cls = '') { const s = $('status'); s.textContent = s.title = text; s.className = 'status ' + cls; }
 function busy(on) {
@@ -78,8 +127,9 @@ function busy(on) {
 async function start(file) {
   if (!file) return;
   if (timer && jobId) { clearInterval(timer); timer = null; await cancelJob(); }  // a new file replaces the running job
-  fileName = file.name;
+  fileName = file.name; tables = []; cell = null;
   $('fileName').textContent = file.name; $('info').hidden = false; $('doneRow').hidden = true;
+  if (document.body.classList.contains('wide')) toggleWide();
   busy(true); setStatus('읽는 중...');
   const fd = new FormData();
   fd.append('file', file);
@@ -97,7 +147,8 @@ async function start(file) {
 async function poll() {
   if (!jobId) return;
   const st = await (await fetch(`/api/jobs/${jobId}`)).json();
-  const n = (st.tables || []).length;
+  tables = st.tables || [];
+  const n = tables.length;
   if (st.status !== 'done' && st.status !== 'cancelled' && st.status !== 'error') {
     const page = st.total_pages > 1 ? ` (${st.done_pages}/${st.total_pages}쪽)` : '';
     setStatus(`읽는 중${page} · 표 ${n}개 찾음`);
@@ -109,13 +160,209 @@ async function poll() {
   $('btnOpen').hidden = $('btnSave').hidden = !ready;
   if (st.status === 'error') return setStatus(st.message || '오류', 'warn');
   if (st.status === 'cancelled') return setStatus(ready ? `중지됨 · 그때까지 표 ${n}개` : '중지됨', 'warn');
-  if (!ready) return setStatus('표를 찾지 못했습니다. 자세히에서 원본을 확인하세요.', 'warn');
-  if (st.total_audit > 0) setStatus(`표 ${n}개 · 확인 필요 ${st.total_audit}셀 (Excel에서 노란색)`, 'warn');
-  else setStatus(`표 ${n}개 · 모든 셀 원본과 일치`, 'ok');
+  if (!ready) return setStatus('표를 찾지 못했습니다. 자세히 → 전체 편집 창에서 원본을 확인하세요.', 'warn');
+  showTotals();
+}
+
+// cells plus column names not proven against the original (names carry ' [?]')
+const auditOf = t => t.verified.flat().filter(v => !v).length + t.columns.filter(c => c.endsWith(' [?]')).length;
+
+function showTotals() {
+  const aud = tables.reduce((a, t) => a + auditOf(t), 0);
+  if (aud > 0) setStatus(`표 ${tables.length}개 · 확인 필요 ${aud}셀 (Excel에서 노란색)`, 'warn');
+  else setStatus(`표 ${tables.length}개 · 모든 셀 원본과 일치`, 'ok');
 }
 
 async function cancelJob() { if (jobId) await fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' }); }
 
+// ---------------------------------------------------------------- 자세히: table beside, review orange cells
+function toggleWide() {
+  const wide = document.body.classList.toggle('wide');
+  $('right').hidden = !wide;
+  $('btnMore').textContent = wide ? '◂ 접기' : '자세히 ▸';
+  if (window.pywebview) window.pywebview.api.set_wide(wide);
+  if (wide) {
+    $('tblSel').innerHTML = tables.map((t, i) =>
+      `<option value="${i}">P${t.page} 표 ${t.table_idx + 1}${t.audit_count ? ` · 확인 ${t.audit_count}` : ''}</option>`).join('');
+    $('tblSel').hidden = tables.length < 2;
+    const first = tables.findIndex(t => t.audit_count > 0);
+    pickTable(first < 0 ? 0 : first);
+    if (first >= 0) nextAudit();
+  }
+}
+
+function pickTable(i) {
+  ti = i; cell = null; $('check').hidden = $('splitRow').hidden = true; $('tblSel').value = i;
+  renderGrid(); showOrig();
+}
+
+// original table (cropped to the table), the chosen cell outlined in red; one image pixel per screen pixel
+function showOrig() {
+  const t = tables[ti], img = $('orig');
+  const has = !!(t && t.has_image && t.table_box);
+  $('origWrap').hidden = $('origLabel').hidden = !has;
+  if (!has) return;
+  img.onload = () => {
+    const d = window.devicePixelRatio || 1;
+    img.style.width = `${img.naturalWidth / d}px`;
+    const b = cell && t.cell_bboxes[cell.r] && t.cell_bboxes[cell.r][cell.c];
+    if (b) {  // keep the chosen cell in view
+      const k = img.clientWidth / img.naturalWidth, w = $('origWrap');
+      w.scrollTo({ left: ((b[0] + b[2]) / 2 - t.table_box[0]) * k - w.clientWidth / 2,
+                   top: ((b[1] + b[3]) / 2 - t.table_box[1]) * k - w.clientHeight / 2 });
+    }
+  };
+  const hl = cell && !cell.h ? `&highlight=${cell.r},${cell.c}` : '';
+  img.src = `/api/jobs/${jobId}/page_image/${ti}?grid=1&crop=1${hl}&ts=${Date.now()}`;
+}
+
+// clicking a cell on the original picks it in the converted table
+$('orig').addEventListener('click', e => {
+  const t = tables[ti], img = e.currentTarget;
+  if (!t || !t.cell_bboxes || !t.table_box) return;
+  const k = img.naturalWidth / img.clientWidth;
+  const x = e.offsetX * k + t.table_box[0], y = e.offsetY * k + t.table_box[1];
+  for (let r = 0; r < t.cell_bboxes.length; r++)
+    for (let c = 0; c < t.cell_bboxes[r].length; c++) {
+      const b = t.cell_bboxes[r][c];
+      if (x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) { pickCell(r, c); return; }
+    }
+});
+
+function renderGrid() {
+  const t = tables[ti];
+  if (!t) { $('grid').innerHTML = ''; return; }
+  const aud = auditOf(t);
+  $('tblInfo').textContent = `${t.num_rows}행 × ${t.num_cols}열` + (aud ? ` · 주황 ${aud}셀을 원본과 확인` : ' · 모든 셀 원본과 일치');
+  $('btnNext').disabled = !tables.some(x => auditOf(x) > 0);
+  const named = t.columns.some(c => !/^Col_\d+$/.test(c));  // Col_1.. = no header row found: nothing to show
+  let h = '<table>' + (named ? '<thead><tr>' + t.columns.map((name, c) => {
+    const unproven = name.endsWith(' [?]');  // header not proven: orange like a review cell, click to check
+    const cls = (unproven ? 'audit ' : '') + (cell && cell.h && cell.c === c ? 'sel' : '');
+    return `<th class="${cls}" onclick="pickHeader(${c})">${esc(unproven ? name.slice(0, -4) : name)}</th>`;
+  }).join('') + '</tr></thead>' : '') + '<tbody>';
+  // a merged cell's box spans the cells it covers (server side): draw it as one cell, skip the covered ones
+  const B = t.cell_bboxes || [], covered = new Set();
+  t.rows.forEach((row, r) => {
+    h += '<tr>' + row.map((txt, c) => {
+      if (covered.has(`${r},${c}`)) return '';
+      let cs = 1, rs = 1;
+      const b = B[r] && B[r][c];
+      if (b) {
+        while (c + cs < row.length && B[r][c + cs] && B[r][c + cs][0] < b[2] - 1) cs++;
+        while (r + rs < t.rows.length && B[r + rs] && B[r + rs][c] && B[r + rs][c][1] < b[3] - 1) rs++;
+        for (let i = 0; i < rs; i++) for (let j = 0; j < cs; j++) if (i || j) covered.add(`${r + i},${c + j}`);
+      }
+      const cls = (t.verified[r][c] ? '' : 'audit ') + (cell && cell.r === r && cell.c === c ? 'sel' : '');
+      return `<td class="${cls}"${cs > 1 ? ` colspan="${cs}"` : ''}${rs > 1 ? ` rowspan="${rs}"` : ''} onclick="pickCell(${r},${c})">${esc(txt)}</td>`;
+    }).join('') + '</tr>';
+  });
+  $('grid').innerHTML = h + '</tbody></table>';
+  const sel = $('grid').querySelector('td.sel, th.sel');
+  if (sel) sel.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function pickCell(r, c) {
+  const t = tables[ti];
+  cell = { r, c };
+  $('check').hidden = false;
+  $('cellInfo').textContent = `${r + 1}행 ${c + 1}열` + (t.verified[r][c] ? ' · 원본과 일치' : '');
+  $('cellInput').value = t.rows[r][c].replace(/\n/g, '\\n');
+  $('splitRow').hidden = true;
+  $('btnSplit').hidden = !mergedAt(t, r, c);
+  renderGrid(); showOrig();
+  $('cellInput').focus(); $('cellInput').select();
+}
+
+// a merged data cell anchored here (layout cell with the grid boxes it covers)
+const mergedAt = (t, r, c) => ((t.layout || {}).cells || []).find(x =>
+  x.drs && x.drs[0] === r && x.c === c && x.boxes && (x.rs > 1 || x.cs > 1));
+
+// 칸 나누기: one box per grid cell the merged cell covers; the first keeps the current reading
+function startSplit() {
+  const t = tables[ti], m = mergedAt(t, cell.r, cell.c);
+  if (!m) return;
+  const name = c => (t.columns[c] || '').replace(/ \[\?\]$/, '');
+  let h = '';
+  m.drs.forEach((di, i) => { for (let j = 0; j < m.cs; j++) {
+    const v = i === 0 && j === 0 ? t.rows[cell.r][cell.c].replace(/\n/g, '\\n') : '';
+    h += `<input class="split" placeholder="${esc(`${di + 1}행 ${name(cell.c + j) || (cell.c + j + 1) + '열'}`)}" value="${esc(v)}">`;
+  } });
+  $('splitInputs').innerHTML = h;
+  $('check').hidden = true; $('splitRow').hidden = false;
+  const ins = [...document.querySelectorAll('#splitInputs input')];
+  ins.forEach(x => x.addEventListener('keydown', e => { if (e.key === 'Enter') confirmSplit(); }));
+  ins[0].focus(); ins[0].select();
+}
+
+async function confirmSplit() {
+  const texts = [...document.querySelectorAll('#splitInputs input')].map(x => x.value.replace(/\\n/g, '\n'));
+  const data = await (await fetch(`/api/jobs/${jobId}/split`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ table_idx: ti, row: cell.r, col: cell.c, texts })
+  })).json();
+  if (!data.ok) { setStatus(`칸 나누기 실패: ${data.error || ''}`, 'warn'); return; }
+  tables = (await (await fetch(`/api/jobs/${jobId}`)).json()).tables || tables;
+  $('splitRow').hidden = true;
+  showTotals();
+  nextAudit();
+}
+
+// column name: confirm as read, or fix (multi-level names: 'upper / lower')
+function pickHeader(c) {
+  const t = tables[ti];
+  cell = { h: true, c };
+  $('check').hidden = false; $('splitRow').hidden = true; $('btnSplit').hidden = true;
+  $('cellInfo').textContent = `${c + 1}열 이름`;
+  $('cellInput').value = t.columns[c].replace(/ \[\?\]$/, '');
+  renderGrid(); showOrig();
+  $('cellInput').focus(); $('cellInput').select();
+}
+
+async function confirmHeader() {
+  const t = tables[ti];
+  const data = await (await fetch(`/api/jobs/${jobId}/header`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ table_idx: ti, col: cell.c, text: $('cellInput').value })
+  })).json();
+  if (!data.ok) { setStatus(`고치기 실패: ${data.error || ''}`, 'warn'); return; }
+  t.columns = data.columns;
+  showTotals();
+  nextAudit();
+}
+
+async function confirmCell() {
+  if (!cell) return;
+  if (cell.h) return confirmHeader();
+  const t = tables[ti], { r, c } = cell;
+  const text = $('cellInput').value.replace(/\\n/g, '\n');
+  const res = await fetch(`/api/jobs/${jobId}/cell`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ table_idx: ti, row: r, col: c, text })
+  });
+  const data = await res.json();
+  if (!data.ok) { setStatus(`고치기 실패: ${data.error || ''}`, 'warn'); return; }
+  if (data.applied_identical > 0) tables = (await (await fetch(`/api/jobs/${jobId}`)).json()).tables || tables;
+  else { t.rows[r][c] = text; t.verified[r][c] = true; t.audit_count = data.audit_count; }
+  showTotals();
+  nextAudit();
+}
+
+function nextAudit() {
+  for (let k = 0; k < tables.length; k++) {
+    const i = (ti + k) % tables.length, t = tables[i];
+    const hc = t.columns.findIndex(x => x.endsWith(' [?]'));
+    if (hc >= 0) { if (i !== ti) pickTable(i); pickHeader(hc); return; }
+    for (let r = 0; r < t.num_rows; r++)
+      for (let c = 0; c < t.num_cols; c++)
+        if (!t.verified[r][c]) { if (i !== ti) pickTable(i); pickCell(r, c); return; }
+  }
+  cell = null; $('check').hidden = $('splitRow').hidden = true; renderGrid(); showOrig();
+}
+
+$('cellInput').addEventListener('keydown', e => { if (e.key === 'Enter') confirmCell(); });
+
+// ---------------------------------------------------------------- open · save · full editor
 const base = () => (fileName ? fileName.replace(/\.[^.]+$/, '') : 'tables') + '_tables';
 async function openXlsx() {
   const url = `/api/jobs/${jobId}/export/xlsx`;
@@ -141,6 +388,7 @@ window.addEventListener('dragover', e => { e.preventDefault(); drop.classList.ad
 window.addEventListener('dragleave', e => { if (!e.relatedTarget) drop.classList.remove('over'); });
 window.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); start(e.dataTransfer.files[0]); });
 window.addEventListener('paste', e => {
+  if (e.target.closest && e.target.closest('input, textarea, select')) return;
   const f = [...(e.clipboardData?.files || [])].find(x => x.type.startsWith('image/'));
   if (!f) return;
   e.preventDefault();
