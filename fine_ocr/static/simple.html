@@ -85,6 +85,7 @@
   <div class="row" id="doneRow" hidden>
     <button id="btnOpen" class="primary" onclick="openXlsx()">Excel로 열기</button>
     <button id="btnSave" onclick="saveXlsx()">저장</button>
+    <button id="btnWord" class="plain" hidden onclick="openWord()" title="표와 본문 글 · 그림을 페이지 순서대로 Word로">Word로</button>
     <button id="btnMore" class="plain" onclick="toggleWide()" title="변환된 표를 옆에 펼쳐 보고 주황 셀을 원본과 비교해 고치기">자세히 ▸</button>
   </div>
 </div>
@@ -113,7 +114,7 @@
   </div>
 </div>
 <script>
-let jobId = null, fileName = '', timer = null, tables = [], ti = 0, cell = null;
+let fmt = 'xlsx', unread = 0, jobId = null, fileName = '', timer = null, tables = [], ti = 0, cell = null;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -151,15 +152,23 @@ async function poll() {
   const n = tables.length;
   if (st.status !== 'done' && st.status !== 'cancelled' && st.status !== 'error') {
     const page = st.total_pages > 1 ? ` (${st.done_pages}/${st.total_pages}쪽)` : '';
-    setStatus(`읽는 중${page} · 표 ${n}개 찾음`);
+    // a picture's table can take minutes (font search): say so, or it looks stuck
+    const pic = /페이지 (\d+) 표 \d+ (폰트|새 폰트)/.exec(st.message || '');
+    setStatus(`읽는 중${page} · 표 ${n}개 찾음` + (pic ? ` · ${pic[1]}쪽 그림 속 표의 글꼴 찾는 중 (몇 분 걸릴 수 있음)` : ''));
     return;
   }
   clearInterval(timer); timer = null; busy(false);
-  const ready = n > 0;
+  unread = st.unread_tables || 0;
+  const ready = n > 0, textOnly = !ready && st.has_text;  // no table: the body text goes out as Word
+  fmt = textOnly ? 'docx' : 'xlsx';
   $('doneRow').hidden = false;
-  $('btnOpen').hidden = $('btnSave').hidden = !ready;
+  $('btnOpen').textContent = textOnly ? 'Word로 열기' : 'Excel로 열기';
+  $('btnOpen').hidden = $('btnSave').hidden = !(ready || textOnly);
+  $('btnWord').hidden = !(ready && st.has_text);  // tables and the body text around them, page by page
   if (st.status === 'error') return setStatus(st.message || '오류', 'warn');
-  if (st.status === 'cancelled') return setStatus(ready ? `중지됨 · 그때까지 표 ${n}개` : '중지됨', 'warn');
+  if (st.status === 'cancelled') return setStatus(ready ? `중지됨 · 그때까지 표 ${n}개`
+    : textOnly ? '중지됨 · 그때까지 읽은 본문을 Word로 열거나 저장' : '중지됨', 'warn');
+  if (textOnly) return setStatus('표 없음 · 본문 글을 Word로 열거나 저장', 'ok');
   if (!ready) return setStatus('표를 찾지 못했습니다. 자세히 → 전체 편집 창에서 원본을 확인하세요.', 'warn');
   showTotals();
 }
@@ -169,7 +178,8 @@ const auditOf = t => t.verified.flat().filter(v => !v).length + t.columns.filter
 
 function showTotals() {
   const aud = tables.reduce((a, t) => a + auditOf(t), 0);
-  if (aud > 0) setStatus(`표 ${tables.length}개 · 확인 필요 ${aud}셀 (Excel에서 노란색)`, 'warn');
+  const pics = unread ? ` · 그림 속 표 ${unread}개는 글자 확인 못 함` : '';
+  if (aud > 0) setStatus(`표 ${tables.length}개 · 확인 필요 ${aud}셀${pics} (Excel에서 노란색)`, 'warn');
   else setStatus(`표 ${tables.length}개 · 모든 셀 원본과 일치`, 'ok');
 }
 
@@ -363,18 +373,24 @@ function nextAudit() {
 $('cellInput').addEventListener('keydown', e => { if (e.key === 'Enter') confirmCell(); });
 
 // ---------------------------------------------------------------- open · save · full editor
-const base = () => (fileName ? fileName.replace(/\.[^.]+$/, '') : 'tables') + '_tables';
+const base = () => (fileName ? fileName.replace(/\.[^.]+$/, '') : 'tables') + (fmt === 'docx' ? '_text' : '_tables');
 async function openXlsx() {
-  const url = `/api/jobs/${jobId}/export/xlsx`;
+  const url = `/api/jobs/${jobId}/export/${fmt}`;
   if (!window.pywebview) { location.href = url; return; }
-  try { await window.pywebview.api.open_export(url, `${base()}.xlsx`); }
+  try { await window.pywebview.api.open_export(url, `${base()}.${fmt}`); }
   catch (e) { setStatus(`열기 실패: ${e && e.message ? e.message : e} - 저장한 뒤 여세요.`, 'warn'); }
 }
 async function saveXlsx() {
-  const url = `/api/jobs/${jobId}/export/xlsx`;
+  const url = `/api/jobs/${jobId}/export/${fmt}`;
   if (!window.pywebview) { location.href = url; return; }
-  try { const p = await window.pywebview.api.save_export(url, `${base()}.xlsx`); if (p) setStatus(`저장됨: ${p}`, 'ok'); }
+  try { const p = await window.pywebview.api.save_export(url, `${base()}.${fmt}`); if (p) setStatus(`저장됨: ${p}`, 'ok'); }
   catch (e) { setStatus(`저장 실패: ${e && e.message ? e.message : e} - 다른 폴더를 고르세요.`, 'warn'); }
+}
+async function openWord() {
+  const url = `/api/jobs/${jobId}/export/docx`;
+  if (!window.pywebview) { location.href = url; return; }
+  try { await window.pywebview.api.open_export(url, `${fileName ? fileName.replace(/\.[^.]+$/, '') : 'tables'}.docx`); }
+  catch (e) { setStatus(`열기 실패: ${e && e.message ? e.message : e}`, 'warn'); }
 }
 function openEditor() {
   if (!jobId) return;

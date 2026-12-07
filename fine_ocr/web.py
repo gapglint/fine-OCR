@@ -23,9 +23,10 @@ from starlette.routing import Route
 
 from .auditor import AuditItem, _make_diff_heatmap, write_audit_report
 from .cli import _detect_table_columns
-from .exporter import export_results
+from .exporter import _write_docx, export_results
 from .font_backend import HAS_WIN32, enumerate_system_fonts, render_line_exact
-from .font_detector import _measure_font_height_for_target, build_auto_decoder_for_grid, estimate_font_heights_and_script
+from .font_detector import (_measure_font_height_for_target, build_auto_decoder_for_grid, estimate_font_heights_and_script,
+                            screen_font_absent)
 from .glyph_bank import GlyphBank, MultiFontBank
 from .grid_detector import CellBox, TableGrid, TextLineStrip, detect_tables, split_cell_lines
 from . import browser_check
@@ -85,6 +86,7 @@ class WebTableData:
     pos: tuple = (0.0, 0.0, 1.0, 0.0)  # (x0, top, x1, bottom) as page shares: where the Word rebuild puts it
     redrawn: set = field(default_factory=set)  # (row, col) cells a browser re-draw reproduced
     lossy: int = 0  # the page image is JPEG: the browser re-draw's luma tolerance for its quality (0: lossless)
+    no_screen_font: bool = False  # fingerprint gate: no font draws these glyph boxes (a picture scaled into a document)
 
     def audit_count(self) -> int:
         # every unverified cell, also ones with no text (ink no font could reproduce)
@@ -282,6 +284,8 @@ def _sample_cells(grid) -> set:
 
 
 def _sample_fit(dec: MultiFontDecoder, grid, sample: set) -> float:
+    if getattr(dec, "no_screen_font", False):
+        return 0.0  # the fingerprint gate already found no font: reading with a stand-in took ~1 minute per picture
     if not sample:
         return 1.0
     _, det = dec.decode_table(grid, only_cells=sample)
@@ -375,7 +379,8 @@ def _recheck_with_document_glyphs(job: ExtractionJob, line_log: list) -> None:
     pending = [
         t for t in job.tables
         if t.grid is not None and t.decoder is not None and t.audit_count() > 0 and t.font_fit >= NO_FONT_BELOW
-    ]  # no-font tables: learning from a wrong font's lines cannot help, skip the expensive re-decode
+        and any(ok and txt for row, vr in zip(t.rows, t.verified) for txt, ok in zip(row, vr))
+    ]  # no-font tables, and tables whose font proved no text cell: learning from a wrong font's lines cannot help
     if not pending:
         return
     job.message = "문서 글자 학습 후 검수 셀 재확인 중..."
@@ -723,6 +728,10 @@ def _recheck_with_browser(job: ExtractionJob) -> None:
 
 
 GRAY_KEYS = 3  # GDI-ranked fonts read with Edge-drawn glyphs (~15 s each)
+GRAY_PROBE = 6  # cells a font must redraw at least one of before the whole table is redrawn with it
+# a table whose font search (all GRAY_KEYS candidates: a grayscale 13 px Arial capture ranks Calibri first) finds
+# no Edge font stops the pass; the rest stay in review (a manual's scaled pictures took 9 minutes)
+GRAY_MISSES = 1
 
 
 def _recheck_gray_with_browser(job: ExtractionJob) -> None:
@@ -731,7 +740,9 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
     score still ranks the right font first: the top fonts are each drawn by Edge in grayscale, their glyphs read the
     cells, and a reading is confirmed by the Edge re-draw alone (the usual unique-match rule). The font that
     confirms most cells is kept. Hangul too: syllables are read with GDI's."""
-    tables = [t for t in job.tables if t.grid is not None and t.font_fit < NO_FONT_BELOW and t.cell_bboxes is not None]
+    # scaled pictures (fingerprint gate) are left out: Edge cannot draw them either, and each one cost minutes
+    tables = [t for t in job.tables if t.grid is not None and t.font_fit < NO_FONT_BELOW and t.cell_bboxes is not None
+              and not t.no_screen_font]
     browser = browser_check.find_browser() if tables else None
     if browser is None:
         return
@@ -741,9 +752,10 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
     # per text height: the font a table of this document confirmed with (later pages start there, without the
     # ranking and size fit), or None when none did (a resampled page: later ones at that height are skipped)
     memo: Dict[tuple, Optional[tuple]] = {}
+    misses = 0  # fresh font searches in a row that confirmed nothing
     for tbl in tables:
-        if job.cancel_event.is_set():
-            return
+        if job.cancel_event.is_set() or misses >= GRAY_MISSES:
+            return  # not a grayscale screenshot document: the rest stay in review (each search cost ~1 minute)
         cells = [(ri, ci, c) for ri, row in enumerate(tbl.grid.rows) for ci, _ in enumerate(row)
                  if (c := _text_crop(tbl, ri, ci)) is not None and c.shape[0] > 8 and c.shape[1] > 8]
         strips = [st for row in tbl.grid.rows for c in row for st in c.lines]
@@ -761,12 +773,19 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
         else:
             samples = _pick_sample_strips(tbl.grid, max_samples=4)
             ranked = []
+
+            def rank(face, w, fhs):
+                for fh in fhs:
+                    sc = _score_font_candidate_zero_shot(samples, face, w, fh, use_hangul=has_hangul)
+                    if sc is not None:
+                        ranked.append((sc[0], face, w, fh))
+            sized = sorted({h for h in heights if h < 0})
             for face in dict.fromkeys(f for f in (TIER1_KOREAN_FONTS if has_hangul else TIER1_LATIN_FONTS) if f in installed):
                 for w in (400, 700):
-                    for fh in sorted({h for h in heights if h < 0} | {h + d for h in heights if h < 0 for d in (-1, 1)}):
-                        sc = _score_font_candidate_zero_shot(samples, face, w, fh, use_hangul=has_hangul)
-                        if sc is not None:
-                            ranked.append((sc[0], face, w, fh))
+                    rank(face, w, sized)
+            # sizes a pixel off only for the leading fonts (half the ranking time; ~45 s per table before)
+            for face, w in list(dict.fromkeys((f, w) for _, f, w, _ in sorted(ranked, reverse=True)))[:2 * GRAY_KEYS]:
+                rank(face, w, sorted({h + d for h in sized for d in (-1, 1)} - set(sized)))
             tops = sorted(ranked, reverse=True)[:GRAY_KEYS]
         best = None
         for _, face, w, fh in tops:
@@ -796,7 +815,14 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
                         rows, _ = dec3.decode_table(tbl.grid, keep_audit_canvases=False)
                 fonts = fonts or [font]
                 todo = [(ri, ci, c) for ri, ci, c in cells if rows[ri][ci].strip()]
-                res = browser_check.verify(browser, [(c.astype(np.int16), rows[ri][ci].strip(), fonts, tbl.lossy) for ri, ci, c in todo])
+                items = [(c.astype(np.int16), rows[ri][ci].strip(), fonts, tbl.lossy) for ri, ci, c in todo]
+                # the longest readings first: a font that redraws none of them is not this table's (~30 s saved each)
+                head = sorted(range(len(items)), key=lambda k: -len(items[k][1]))[:GRAY_PROBE]
+                probe = browser_check.verify(browser, [items[k] for k in head], first_round=True) if len(items) > GRAY_PROBE else None
+                if probe is not None and not any(probe):
+                    res = [None] * len(items)
+                else:
+                    res = browser_check.verify(browser, items)
             except Exception:  # browser missing / blocked / timed out: the cells stay in review
                 traceback.print_exc()
                 return
@@ -806,6 +832,7 @@ def _recheck_gray_with_browser(job: ExtractionJob) -> None:
                         (face, w, fh, fonts))
         if hkey not in memo:
             memo[hkey] = best[3] if best and best[0] else None
+            misses = 0 if memo[hkey] else misses + 1
         if not best or not best[0]:
             continue
         got, rows, name, _ = best
@@ -853,6 +880,10 @@ def _run_job_thread(job: ExtractionJob) -> None:
         decoders: List[Tuple[MultiFontDecoder, str]] = []  # every font met so far in this job
         cur_dec = 0
         fresh_detections = 0
+        no_fit_search = False
+        # decoders that fitted < NO_FONT_BELOW of the very table they were found on: the best of a hopeless search
+        # (an unrelated font). Trying them on later tables found nothing and cost ~1 minute per picture.
+        failed: set = set()  # a full font search found nothing that draws these pixels: more searches would repeat it
         quick_confirmed: set = set()  # decoder indices a quick detection already re-confirmed
         good_decoders: set = set()  # decoder indices that fitted a whole table (tried first, full decode)
         low_fit_tables = 0  # tables no available font matches (font likely missing on this PC)
@@ -927,54 +958,81 @@ def _run_job_thread(job: ExtractionJob) -> None:
                         job.message = "사용자에 의해 중지됨"
                         return
                     t_tbl0 = time.perf_counter()
-                    if not decoders:
+                    seeded = not decoders
+                    if seeded:
                         job.message = f"페이지 {pnum} 표 {tidx+1} 폰트·한글 자동 탐지 중..."
                         decoders.append(_new_decoder(grid, primary_bank))
+                        gated = getattr(decoders[0][0], "no_screen_font", False)
+                        fresh_detections += primary_bank is None and not gated  # the seed is a full search too
+                        if gated:
+                            failed.add(0)
 
                     # Font choice. A font that already fitted a table is tried on the whole table first. Any other
                     # candidate (known fonts, then a fresh detection) is scored on a ~16-cell sample, and only the
                     # winner decodes the full table: on scans or missing fonts nothing fits and full decodes of
                     # every candidate took minutes per page.
                     full_res = None
-                    if cur_dec in good_decoders:
+                    # same gate as the font search, before any known font is tried: no font can draw this table
+                    gated = primary_bank is None and not seeded and screen_font_absent(grid)
+                    if gated:
+                        full_res = _no_font_result(grid)
+                    elif cur_dec in good_decoders:
                         full_res = _decode_with(decoders[cur_dec][0], grid)
-                    if full_res is not None and _mostly_verified(full_res[1]):
+                    if gated or (full_res is not None and _mostly_verified(full_res[1])):
                         chosen = cur_dec
                     else:
                         sample = _sample_cells(grid)
                         scores: Dict[int, float] = {}
-                        order = [cur_dec] + [i for i in range(len(decoders)) if i != cur_dec]
-                        for i in order:
+                        order = [i for i in [cur_dec] + list(range(len(decoders))) if i not in failed]
+                        for i in dict.fromkeys(order):
                             scores[i] = _sample_fit(decoders[i][0], grid, sample)
                             if scores[i] >= 0.9:
                                 break
                         else:
-                            best_fit = max(scores.values())
+                            best_fit = max(scores.values(), default=0.0)
+                            if seeded and best_fit < NO_FONT_BELOW and 0 not in failed:
+                                no_fit_search = True  # a real search (not the quick gate) found nothing
+                                failed.add(0)
                             # 60-90% fit: quick search over common fonts (seconds); below 60%: search every
                             # installed font (up to a minute), capped per job
                             full = best_fit < FRESH_DETECTION_BELOW
                             allowed = fresh_detections < MAX_FONT_DETECTIONS if full else cur_dec not in quick_confirmed
+                            # the seed search just ran on this very table (same input, same answer); and after a
+                            # search that found no font at all, more full searches only repeat minutes of failure
+                            allowed = allowed and not seeded and not (full and no_fit_search)
                             if primary_bank is None and allowed:
                                 fresh_detections += full
                                 job.message = f"페이지 {pnum} 표 {tidx+1} 새 폰트 감지 중..."
                                 cand = _new_decoder(grid, None, full_search=full)
+                                gated = getattr(cand[0], "no_screen_font", False)
+                                if gated:
+                                    fresh_detections -= full  # the gate answered in a moment: no search spent
                                 known = [i for i, (_, n) in enumerate(decoders) if n == cand[1]]
-                                if known:
+                                if gated:
+                                    pass  # a stand-in font: neither a match nor a new candidate
+                                elif known:
                                     quick_confirmed.update(known)  # detection agrees with a font we have
                                 else:
                                     decoders.append(cand)
                                     scores[len(decoders) - 1] = _sample_fit(cand[0], grid, sample)
-                        chosen = max(scores, key=scores.get)
+                                    if scores[len(decoders) - 1] < NO_FONT_BELOW:
+                                        failed.add(len(decoders) - 1)
+                                if full and max(scores.values(), default=0.0) < NO_FONT_BELOW and not gated:
+                                    no_fit_search = True
+                        chosen = max(scores, key=scores.get) if scores else cur_dec
                         # a JPEG ClearType capture fails GDI's strict gates on its noise alone: read it anyway, the
                         # Edge re-draw (luma, guard band) decides (grayscale ones go to the grayscale pass)
                         lossy_ct = content.image.ext in LOSSY_FORMATS and not browser_check.no_fringe(
                             [st.ink_rgb for r in grid.rows for c in r for st in c.lines][:40])
-                        if scores[chosen] < NO_FONT_BELOW and not lossy_ct:
+                        no_font = not scores or getattr(decoders[chosen][0], "no_screen_font", False)
+                        if scores.get(chosen, 0.0) < NO_FONT_BELOW and (not lossy_ct or no_font):
                             full_res = _no_font_result(grid)  # nothing fits: review, font finder, no full decode
                         elif full_res is None or chosen != cur_dec:
                             full_res = _decode_with(decoders[chosen][0], grid)
                     cur_dec = chosen
                     rows, details, tbl_log = full_res
+                    if not gated and cur_dec not in good_decoders and not _verified_count(details):
+                        failed.add(cur_dec)  # read a whole table and proved nothing: not tried on later tables
                     if grid.two_col_borderless and _continued_sentences(rows):
                         continue  # body text beside a menu, not a table: left to the page text
                     if _mostly_verified(details):
@@ -1019,6 +1077,7 @@ def _run_job_thread(job: ExtractionJob) -> None:
                             grid=grid,
                             decoder=dec_used,
                             font_fit=_fit_ratio(details),
+                            no_screen_font=gated or getattr(decoders[cur_dec][0], "no_screen_font", False),
                             pos=_raster_pos(content, grid),
                         )
                     )
@@ -1142,6 +1201,10 @@ async def api_job_status(request: Request) -> JSONResponse:
             "total_nonempty": total_ne,
             "total_audit": total_aud,
             "pdf_fonts": job.pdf_fonts,
+            "has_text": any(job.page_blocks.values()),
+            # tables no font could read (pictures scaled into a document, or skipped by a re-check): told, not hidden
+            "unread_tables": sum(1 for t in job.tables if t.grid is not None and t.font_fit < NO_FONT_BELOW
+                                 and not any(ok and x for r, v in zip(t.rows, t.verified) for x, ok in zip(r, v))),  # text outside tables: Word export works without any table
             "tables": [t.to_summary_dict(i) for i, t in enumerate(job.tables)],
         }
     )
@@ -1385,6 +1448,14 @@ async def api_export(request: Request) -> Response:
     job_id = request.path_params["job_id"]
     fmt = request.path_params["fmt"].lower()
     job = JOBS.get(job_id)
+    if job is not None and not job.tables and fmt == "docx" and any(job.page_blocks.values()):
+        # no table at all (manual, report): the body text and pictures as Word
+        out_dir = os.path.join(job.temp_dir, "exports")
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, f"{os.path.splitext(job.filename)[0]}_text.docx")
+        _write_docx(path, [], dict(job.page_blocks))
+        return FileResponse(path, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            filename=os.path.basename(path))
     if job is None or not job.tables:
         return JSONResponse({"error": "내보낼 테이블이 없습니다."}, status_code=404)
 

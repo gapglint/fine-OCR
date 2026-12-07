@@ -538,7 +538,8 @@ def fit_looks(browser: str, groups: Dict[tuple, Tuple[List[Font], List[Tuple[np.
     return out
 
 
-def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> List[Union[None, bool, Tuple[str, float]]]:
+def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]],
+           first_round: bool = False) -> List[Union[None, bool, Tuple[str, float]]]:
     """Per cell: (accepted reading, mean error) when exactly one of the reading and its look-alikes reproduces the
     pixels in one of the cell's fitted fonts; False when checked but none or several do; None when the cell cannot
     be checked (no fitted font, no dark ink). Cells nothing reproduces get a second round with bigger misreads
@@ -567,7 +568,7 @@ def verify(browser: str, cells: List[Tuple[np.ndarray, str, List[Font]]]) -> Lis
 
     # the two best fonts first; the others (a bold header's weight) only for cells those leave unexplained
     run(range(len(where)), lambda t: [t] + look_alikes(t), lambda f: f[:2])
-    rest = [i for i in range(len(where)) if i not in found]
+    rest = [i for i in range(len(where)) if i not in found and not first_round]  # first_round: a quick probe
     run(rest, lambda t: [t] + look_alikes(t), lambda f: f[2:])
     run([i for i in rest if i not in found], more_alikes, lambda f: f)
     result: List[Union[None, bool, Tuple[str, float]]] = [None] * len(cells)

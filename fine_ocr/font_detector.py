@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import pickle
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -88,6 +90,124 @@ class DetectedFontProfile:
     tier_used: int
     verified_ok: bool
     quality: int = 6  # GDI lfQuality of the templates
+    no_screen_font: bool = False  # the fingerprint gate found no installed font that draws these glyph boxes
+
+
+# Fingerprint gate. A screen capture's glyphs are drawn by a font at a whole pixel size, so most column-connected ink
+# runs of a line are exactly as wide and tall as one glyph of that font. Measured best share of matching runs:
+# GDI captures 0.41-0.81 (8 fonts, JPEG 75 included), Edge captures 0.69-0.79, pictures scaled into a PDF 0.20-0.21.
+# Below FP_MIN no font can reproduce the pixels: the font search (300 candidates, 1-2 minutes) is skipped.
+FP_MIN = 0.33  # pictures up to 0.27, real captures from 0.41
+_FP_INK = 0.14
+_FP_SIZES: Dict[Tuple[str, int, int, bool], frozenset] = {}  # (face, weight, lfHeight, hangul) -> glyph boxes
+_FP_LATIN = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.,:;-_=+()[]%/&#*"
+# glyph boxes are measured once per PC and kept: rendering them took ~1 minute for a document's first odd size.
+# shortcut: not invalidated when a font file is updated in place; delete the file if a font changes.
+_FP_FILE = os.path.join("data", "font_cache", "fp_sizes_v1.pkl")
+_FP_LOADED = False
+
+
+def _fp_load() -> None:
+    global _FP_LOADED
+    if not _FP_LOADED:
+        _FP_LOADED = True
+        try:
+            with open(_FP_FILE, "rb") as f:
+                _FP_SIZES.update(pickle.load(f))
+        except Exception:
+            pass  # first use or unreadable: measured again
+
+
+def _fp_save() -> None:
+    try:
+        os.makedirs(os.path.dirname(_FP_FILE), exist_ok=True)
+        tmp = _FP_FILE + f".{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(dict(_FP_SIZES), f)
+        os.replace(tmp, _FP_FILE)
+    except Exception:
+        pass  # a cache only
+# common syllables: Hangul boxes vary little within a font, a few dozen cover a Korean table's runs
+_FP_HANGUL = "가각간갈감강개거건검게격결경고공과관교구국군권그근금기김나내너노는니다단대도동되두드들등라로를리마만매명모무문물미민바반발방배번법변보부분비사산상새서선설성세소수시신실안양어업에여연영예오온와요용우운원위유으은을음의이인일임자작장재전정제조주중지진차참처천체초최추출치카타터토통트파판평포표프하학한할함해행현형호화회후"
+
+
+def _ink_run_sizes(ink: np.ndarray) -> List[Tuple[int, int]]:
+    """(width, height) of every column-connected ink run of a text line."""
+    col = (ink > _FP_INK).any(axis=0)
+    out, x, w = [], 0, len(col)
+    while x < w:
+        if not col[x]:
+            x += 1
+            continue
+        x0 = x
+        while x < w and col[x]:
+            x += 1
+        ry = np.where((ink[:, x0:x] > _FP_INK).any(axis=1))[0]
+        out.append((x - x0, int(ry[-1] - ry[0] + 1)))
+    return out
+
+
+def _glyph_sizes(face: str, weight: int, fh: int, hangul: bool = False) -> frozenset:
+    key = (face, weight, fh, hangul)
+    if key not in _FP_SIZES:
+        sizes = set()
+        try:
+            bank = GlyphBank.from_windows_gdi(face, fh, weight=weight, quality=6,
+                                              charset=_FP_LATIN + (_FP_HANGUL if hangul else ""))
+        except Exception:
+            bank = None
+        for t in (bank.templates.values() if bank else ()):
+            m = t.ink_rgb.mean(axis=2) > _FP_INK
+            if m.any():
+                xs, ys = np.where(m.any(axis=0))[0], np.where(m.any(axis=1))[0]
+                sizes.add((int(xs[-1] - xs[0] + 1), int(ys[-1] - ys[0] + 1)))
+        _FP_SIZES[key] = frozenset(sizes)
+    return _FP_SIZES[key]
+
+
+def _no_screen_font(strips, has_hangul: bool, obs_h: float, installed, user_faces) -> bool:
+    if user_faces:
+        return False  # user font files are always searched (they are why the user is here)
+    common = [f for f in dict.fromkeys(TIER1_LATIN_FONTS + TIER1_KOREAN_FONTS) if f in installed]
+    if has_hangul:
+        common = [f for f in common if _font_supports_hangul(f)]
+    # common fonts only: rarer screen fonts share their glyph boxes closely enough (Trebuchet MS, Lucida Console,
+    # Georgia, Courier New, Franklin Gothic, Palatino, Century Gothic captures all pass); checking every installed
+    # font let 5 of 14 scaled pictures through and cost minutes on first use
+    return fingerprint_fit(strips, obs_h, common, hangul=has_hangul) < FP_MIN
+
+
+def screen_font_absent(grid: TableGrid) -> bool:
+    """No common font draws this table's glyph boxes (a picture scaled into a document): reading it is futile."""
+    strips = [st for row in grid.rows for c in row for st in c.lines]
+    if not strips:
+        return False
+    _, has_hangul, obs_h = estimate_font_heights_and_script(strips)
+    return _no_screen_font(strips, has_hangul, obs_h, set(enumerate_system_fonts()), load_user_fonts())
+
+
+def fingerprint_fit(strips: List[TextLineStrip], obs_h: float, faces: List[str], hangul: bool = False,
+                    stop_at: float = 1.01) -> float:
+    """Best share of ink runs whose box equals a glyph box of one common font at a size near the observed height."""
+    runs = [r for st in strips[:60] for r in _ink_run_sizes(st.ink)]
+    if not runs:
+        return 1.0  # nothing to measure: let the search decide
+    _fp_load()
+    known = len(_FP_SIZES)
+    best = 0.0
+    for face in faces:
+        for weight in (400, 700):
+            fhs = set(_measure_font_height_for_target(face, weight, obs_h, use_hangul=False)[:3])
+            if hangul:  # obs_h follows the syllable height then
+                fhs |= set(_measure_font_height_for_target(face, weight, obs_h, use_hangul=True)[:3])
+            for fh in sorted(fhs):
+                sizes = _glyph_sizes(face, weight, fh, hangul)
+                best = max(best, sum(r in sizes for r in runs) / len(runs))
+        if best >= stop_at:
+            break
+    if len(_FP_SIZES) > known:
+        _fp_save()
+    return best
 
 
 def _measure_font_height_for_target(
@@ -427,6 +547,9 @@ def _auto_detect_font(
     if gt_samples and any("\uAC00" <= ch <= "\uD7A3" for _, txt in gt_samples for ch in txt):
         has_hangul = True
 
+    if not gt_samples and _no_screen_font(all_strips, has_hangul, obs_h, installed, user_faces):
+            return DetectedFontProfile("Arial", 400, heights[0], False, 0.0, 1.0, 3, False, no_screen_font=True)
+
     samples = _pick_sample_strips(grid, max_samples=4)
     base_q = 6  # natural ClearType; grayscale templates (4) were tried: no gain on GDI grayscale, worse on Edge's
 
@@ -722,4 +845,6 @@ def build_auto_decoder_for_grid(
         else None
     )
     alt_dec = LineDecoder(alt_bank, hangul_bank=alt_hbank, require_calibrated=False)
-    return MultiFontDecoder(prim_dec, fallbacks=[alt_dec]), prof
+    dec = MultiFontDecoder(prim_dec, fallbacks=[alt_dec])
+    dec.no_screen_font = prof.no_screen_font  # callers skip reading with it: it fits nothing
+    return dec, prof
